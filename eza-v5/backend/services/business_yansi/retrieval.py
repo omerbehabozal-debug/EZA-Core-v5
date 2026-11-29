@@ -647,6 +647,15 @@ async def authorize_retrieved_sources(
     return {"sources": kept, "rejected": rejected, "reason": None}
 
 
+class SiblingRetrievalError(RuntimeError):
+    """Sibling source read failed. Callers must fail closed — never treat as empty."""
+
+    def __init__(self, reason: str = "sibling_failed"):
+        code = str(reason or "sibling_failed").strip() or "sibling_failed"
+        self.reason = code
+        super().__init__(code)
+
+
 async def list_sibling_chunks(
     db,
     business_id,
@@ -663,6 +672,10 @@ async def list_sibling_chunks(
 
     When ``allowed_knowledge_version_ids`` is set, ``version_ids`` is intersected
     with that allowlist before the sibling query runs.
+
+    Structured failure reasons (``sibling_failed``, ``schema_missing``,
+    ``postgres_required``, ``flag_off``) are not empty success. Callers that
+    expand siblings for packaging must fail closed on those reasons.
     """
     if not enabled():
         return {"chunks": [], "reason": "flag_off"}

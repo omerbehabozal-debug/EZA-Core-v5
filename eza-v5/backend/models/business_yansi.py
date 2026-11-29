@@ -3,7 +3,7 @@ import json
 import math
 import struct
 import uuid
-from sqlalchemy import Column, String, Text, Boolean, Integer, DateTime, ForeignKey, JSON, UniqueConstraint, CheckConstraint
+from sqlalchemy import Column, String, Text, Boolean, Integer, DateTime, ForeignKey, JSON, UniqueConstraint, CheckConstraint, Index, text
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql import func
@@ -106,14 +106,47 @@ class BusinessProfile(Timestamps, Base):
     verified = Column(Boolean, nullable=False, default=False)
     official = Column(Boolean, nullable=False, default=False)
     status = Column(String(16), nullable=False, default='active')
-    __table_args__ = (CheckConstraint("status IN ('active','suspended','archived')", name='ck_business_status'),)
+    # Dual Mode (07I.5A.1): NULL = legacy compatibility. Not derived from verified/official.
+    # Not a product selector — see product_kind (07I.5A.5).
+    workflow_mode = Column(String(16), nullable=True)
+    workflow_revision = Column(Integer, nullable=True)
+    # Product ownership (07I.5A.5): NULL = unclassified legacy. Server-controlled only.
+    product_kind = Column(String(16), nullable=True)
+    product_revision = Column(Integer, nullable=True)
+    __table_args__ = (
+        CheckConstraint("status IN ('active','suspended','archived')", name='ck_business_status'),
+        CheckConstraint(
+            "workflow_mode IS NULL OR workflow_mode IN ('business','corporate')",
+            name='ck_business_workflow_mode',
+        ),
+        CheckConstraint(
+            "(workflow_mode IS NULL AND workflow_revision IS NULL) OR "
+            "(workflow_mode IS NOT NULL AND workflow_revision IS NOT NULL AND workflow_revision >= 1)",
+            name='ck_business_workflow_revision',
+        ),
+        CheckConstraint(
+            "product_kind IS NULL OR product_kind IN ('business','corporate')",
+            name='ck_business_product_kind',
+        ),
+        CheckConstraint(
+            "(product_kind IS NULL AND product_revision IS NULL) OR "
+            "(product_kind IS NOT NULL AND product_revision IS NOT NULL AND product_revision >= 1)",
+            name='ck_business_product_revision',
+        ),
+    )
 
 class BusinessMember(Base):
     __tablename__ = 'business_members'
     business_id = Column(UUID(as_uuid=True), ForeignKey('business_profiles.id'), primary_key=True)
     user_id = Column(UUID(as_uuid=True), ForeignKey('production_users.id'), primary_key=True)
     role = Column(String(16), nullable=False)
-    __table_args__ = (CheckConstraint("role IN ('owner','editor','viewer')", name='ck_business_role'),)
+    # 07I.5A.2 — tenant-scoped explicit grants (never a mutable shared list default).
+    capability_grants = Column(JSON, nullable=False, default=list, server_default='[]')
+    permission_revision = Column(Integer, nullable=False, default=1, server_default='1')
+    __table_args__ = (
+        CheckConstraint("role IN ('owner','editor','viewer')", name='ck_business_role'),
+        CheckConstraint('permission_revision >= 1', name='ck_business_member_permission_revision'),
+    )
 
 class BusinessKnowledgeVersion(Timestamps, Base):
     __tablename__ = 'business_knowledge_versions'
@@ -208,7 +241,17 @@ class BusinessBrandApplication(Timestamps, Base):
     reviewed_by = Column(UUID(as_uuid=True), ForeignKey('production_users.id'))
     reviewed_at = Column(DateTime(timezone=True))
     business_id = Column(UUID(as_uuid=True), ForeignKey('business_profiles.id'))
-    __table_args__ = (CheckConstraint("status IN ('received','under_review','approved','rejected')", name='ck_business_application_status'),)
+    __table_args__ = (
+        CheckConstraint("status IN ('received','under_review','approved','rejected')", name='ck_business_application_status'),
+        # PostgreSQL: at most one open application per applicant+brand.
+        Index(
+            'uq_business_brand_app_open',
+            'applicant_user_id',
+            'brand_name_normalized',
+            unique=True,
+            postgresql_where=text("status IN ('received', 'under_review')"),
+        ),
+    )
 
 class BusinessApplicationEvent(Base):
     """Append-only audit for application and resulting authority changes."""

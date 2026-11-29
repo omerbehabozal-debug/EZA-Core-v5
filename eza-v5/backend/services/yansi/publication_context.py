@@ -12,6 +12,7 @@ from uuid import UUID
 
 from backend.services.mirror_network import yansi_v2_contract as pub
 from backend.services.yansi import knowledge_bundle as kb
+from backend.services.yansi.frozen_exact_match import frozen_qa_from_manifest
 
 
 class PublicationContextError(ValueError):
@@ -37,6 +38,10 @@ class GroundedPublicationContext:
     bundle_version_number: int
     bundle_hash: str
     access_scope: str
+    contract_version: str = pub.CONTRACT_VERSION
+    # Sealed answer policy snapshot (v2.1). Never derived from live account workflow.
+    answer_policy: dict[str, Any] | None = None
+    answer_policy_mode: str | None = None
     items: tuple[dict[str, Any], ...] = field(default_factory=tuple)
     usage_knowledge_version_ids: frozenset[str] = field(default_factory=frozenset)
     view_knowledge_version_ids: frozenset[str] = field(default_factory=frozenset)
@@ -44,16 +49,19 @@ class GroundedPublicationContext:
     view_item_indexes: frozenset[int] = field(default_factory=frozenset)
     observation_item_indexes: frozenset[int] = field(default_factory=frozenset)
     dropped_digest_mismatches: tuple[str, ...] = field(default_factory=tuple)
+    # Sealed frozen Q/A (question, answer, stepIndex) — never client-supplied.
+    frozen_qa_pairs: tuple[tuple[str, str, int], ...] = field(default_factory=tuple)
 
     def to_public_dict(self) -> dict[str, Any]:
         """Identifiers only — no private locators or sealed private text."""
-        return {
+        out = {
             "nodeId": self.node_id,
             "publicationVersion": self.publication_version,
             "contractHash": self.contract_hash,
             "manifestHash": self.manifest_hash,
             "responsePolicy": self.response_policy,
             "contentKind": self.content_kind,
+            "contractVersion": self.contract_version,
             "businessId": self.business_id,
             "ownerUserId": self.owner_user_id,
             "bundleId": self.bundle_id,
@@ -65,6 +73,9 @@ class GroundedPublicationContext:
             "viewKnowledgeVersionIds": sorted(self.view_knowledge_version_ids),
             "droppedDigestMismatches": list(self.dropped_digest_mismatches),
         }
+        if self.answer_policy_mode is not None:
+            out["answerPolicyMode"] = self.answer_policy_mode
+        return out
 
 
 def _uuid_str(value: Any, code: str = "publication_invalid_id") -> str:
@@ -105,6 +116,8 @@ def _as_dict(row: Any) -> dict[str, Any]:
         "contract_hash": _row_get(row, "contract_hash"),
         "knowledge_bundle_version_ref": _row_get(row, "knowledge_bundle_version_ref"),
         "knowledge_bundle_version_id": _row_get(row, "knowledge_bundle_version_id"),
+        "answer_policy": _row_get(row, "answer_policy"),
+        "approval_metadata": _row_get(row, "approval_metadata"),
         "user_id": _row_get(row, "user_id"),
         "business_id": _row_get(row, "business_id"),
         "bundle_id": _row_get(row, "bundle_id"),
@@ -118,8 +131,76 @@ def _as_dict(row: Any) -> dict[str, Any]:
     }
 
 
-def verify_contract_integrity(publication: dict[str, Any]) -> None:
-    """Recompute dual hashes; fail closed on mismatch."""
+def publication_integrity_projection(
+    publication_row: Any,
+    *,
+    knowledge_bundle_hash: str | None = None,
+) -> dict[str, Any]:
+    """Internal integrity fields from the sealed publication (+ verified bundle hash).
+
+    Does not fill gaps from BusinessProfile, drafts, or client payloads.
+    Not a public DTO — may carry fields needed only for hash verification.
+    """
+    publication = _as_dict(publication_row)
+    contract_version = str(publication.get("contract_version") or pub.CONTRACT_VERSION)
+    answer_policy = publication.get("answer_policy")
+    # Explicit None stays None; ORM missing → None.
+    if answer_policy is not None and not isinstance(answer_policy, dict):
+        raise PublicationContextError("answer_policy_invalid")
+    kb_hash = knowledge_bundle_hash
+    if kb_hash is None:
+        raw = publication.get("knowledge_bundle_hash")
+        kb_hash = str(raw).lower() if raw else None
+    elif kb_hash != "":
+        kb_hash = str(kb_hash).lower()
+    else:
+        kb_hash = None
+    return {
+        "contract_version": contract_version,
+        "node_id": publication.get("node_id"),
+        "publication_version": publication.get("publication_version"),
+        "response_policy": publication.get("response_policy"),
+        "content_kind": publication.get("content_kind"),
+        "content_manifest": publication.get("content_manifest"),
+        "manifest_hash": publication.get("manifest_hash"),
+        "contract_hash": publication.get("contract_hash"),
+        "knowledge_bundle_version_ref": publication.get("knowledge_bundle_version_ref"),
+        "knowledge_bundle_hash": kb_hash,
+        "answer_policy": answer_policy,
+        "approval_metadata": publication.get("approval_metadata"),
+    }
+
+
+def sealed_contract_validate_payload(projection: dict[str, Any]) -> dict[str, Any]:
+    """CamelCase envelope for ``validate_contract`` from an integrity projection."""
+    payload: dict[str, Any] = {
+        "contractVersion": projection.get("contract_version") or pub.CONTRACT_VERSION,
+        "nodeId": str(projection["node_id"]).lower(),
+        "responsePolicy": projection["response_policy"],
+        "contentKind": projection["content_kind"],
+        "contentManifest": projection["content_manifest"],
+        "manifestHash": projection["manifest_hash"],
+        "contractHash": projection["contract_hash"],
+        "knowledgeBundleVersionRef": projection.get("knowledge_bundle_version_ref"),
+        "publicationVersion": int(projection["publication_version"]),
+        "approvalMetadata": projection.get("approval_metadata"),
+    }
+    if payload["contractVersion"] == pub.CONTRACT_VERSION_V21:
+        payload["knowledgeBundleHash"] = projection.get("knowledge_bundle_hash")
+        payload["answerPolicy"] = projection.get("answer_policy")
+    return payload
+
+
+def verify_contract_integrity(
+    publication: dict[str, Any],
+    *,
+    knowledge_bundle_hash: str | None = None,
+) -> None:
+    """Recompute dual hashes; fail closed on mismatch.
+
+    Supports yansi-publication-v2 (legacy seal) and yansi-publication-v2.1
+    (answerPolicy + knowledgeBundleHash). Account workflow cannot rewrite seals.
+    """
     try:
         manifest = pub.validate_manifest(publication["content_manifest"])
         manifest_hash = pub.compute_manifest_hash(manifest)
@@ -127,14 +208,52 @@ def verify_contract_integrity(publication: dict[str, Any]) -> None:
         raise PublicationContextError(exc.code) from exc
     if manifest_hash != str(publication["manifest_hash"]).lower():
         raise PublicationContextError("contract_hash_mismatch")
-    expected = pub.compute_contract_hash(
-        node_id=str(publication["node_id"]),
-        publication_version=int(publication["publication_version"]),
-        response_policy=str(publication["response_policy"]),
-        content_kind=str(publication["content_kind"]),
-        manifest_hash=manifest_hash,
-        knowledge_bundle_version_ref=publication.get("knowledge_bundle_version_ref"),
-    )
+
+    contract_version = str(publication.get("contract_version") or pub.CONTRACT_VERSION)
+    if contract_version not in pub.SUPPORTED_CONTRACT_VERSIONS:
+        raise PublicationContextError("unknown_contract_version")
+
+    kb_hash = knowledge_bundle_hash
+    if kb_hash is None:
+        raw = publication.get("knowledge_bundle_hash")
+        kb_hash = str(raw).lower() if raw else None
+    elif kb_hash != "":
+        kb_hash = str(kb_hash).lower()
+    else:
+        kb_hash = None
+
+    answer_policy = publication.get("answer_policy")
+
+    if contract_version == pub.CONTRACT_VERSION_V21:
+        if not isinstance(answer_policy, dict):
+            raise PublicationContextError("answer_policy_required")
+        try:
+            expected = pub.compute_contract_hash_v21(
+                node_id=str(publication["node_id"]),
+                publication_version=int(publication["publication_version"]),
+                response_policy=str(publication["response_policy"]),
+                content_kind=str(publication["content_kind"]),
+                manifest_hash=manifest_hash,
+                knowledge_bundle_version_ref=publication.get("knowledge_bundle_version_ref"),
+                knowledge_bundle_hash=kb_hash,
+                answer_policy=answer_policy,
+            )
+        except (pub.YansiV2ContractError, Exception) as exc:
+            code = getattr(exc, "code", None) or "contract_hash_mismatch"
+            raise PublicationContextError(str(code)) from exc
+    elif contract_version == pub.CONTRACT_VERSION:
+        if answer_policy is not None:
+            raise PublicationContextError("answer_policy_unexpected")
+        expected = pub.compute_contract_hash(
+            node_id=str(publication["node_id"]),
+            publication_version=int(publication["publication_version"]),
+            response_policy=str(publication["response_policy"]),
+            content_kind=str(publication["content_kind"]),
+            manifest_hash=manifest_hash,
+            knowledge_bundle_version_ref=publication.get("knowledge_bundle_version_ref"),
+        )
+    else:
+        raise PublicationContextError("unknown_contract_version")
     if expected != str(publication["contract_hash"]).lower():
         raise PublicationContextError("contract_hash_mismatch")
 
@@ -237,7 +356,31 @@ def resolve_grounded_publication_context(
     if policy != "grounded":
         raise PublicationContextError("invalid_response_policy")
 
-    verify_contract_integrity(publication)
+    contract_version = str(publication.get("contract_version") or pub.CONTRACT_VERSION)
+    kb_hash_for_seal = str(bundle_version.get("bundle_hash") or "").lower() or None
+    if contract_version == pub.CONTRACT_VERSION_V21 and not kb_hash_for_seal:
+        raise PublicationContextError("bundle_digest_mismatch")
+
+    from backend.services.yansi.dual_mode_policy import (
+        DualModePolicyError,
+        resolve_sealed_answer_mode,
+    )
+
+    try:
+        # Sealed answer policy is authoritative — account workflow cannot rewrite it.
+        answer_policy_mode = resolve_sealed_answer_mode(
+            response_policy=policy,
+            answer_policy=publication.get("answer_policy"),
+            contract_version=contract_version,
+        )
+    except DualModePolicyError as exc:
+        raise PublicationContextError(exc.code) from exc
+
+    projection = publication_integrity_projection(
+        publication,
+        knowledge_bundle_hash=kb_hash_for_seal,
+    )
+    verify_contract_integrity(projection, knowledge_bundle_hash=kb_hash_for_seal)
 
     contract_hash = str(publication["contract_hash"]).lower()
     if expected_contract_hash is not None and str(expected_contract_hash).lower() != contract_hash:
@@ -317,6 +460,12 @@ def resolve_grounded_publication_context(
     if not usage_items:
         raise PublicationContextError("bundle_usage_empty")
 
+    frozen_qa = frozen_qa_from_manifest(publication.get("content_manifest"))
+
+    sealed_answer_policy = publication.get("answer_policy")
+    if sealed_answer_policy is not None and not isinstance(sealed_answer_policy, dict):
+        raise PublicationContextError("answer_policy_invalid")
+
     return GroundedPublicationContext(
         node_id=node_id,
         publication_version=int(publication["publication_version"]),
@@ -331,6 +480,9 @@ def resolve_grounded_publication_context(
         bundle_version_number=int(bundle_version["version"]),
         bundle_hash=bundle_hash,
         access_scope=str(bundle.get("access_scope") or "publication_bound"),
+        contract_version=contract_version,
+        answer_policy=dict(sealed_answer_policy) if isinstance(sealed_answer_policy, dict) else None,
+        answer_policy_mode=answer_policy_mode,
         items=tuple(usage_items),
         usage_knowledge_version_ids=frozenset(usage_kv),
         view_knowledge_version_ids=frozenset(view_kv),
@@ -338,4 +490,5 @@ def resolve_grounded_publication_context(
         view_item_indexes=frozenset(view_indexes),
         observation_item_indexes=frozenset(observation_indexes),
         dropped_digest_mismatches=tuple(dropped),
+        frozen_qa_pairs=frozen_qa,
     )

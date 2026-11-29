@@ -25,37 +25,32 @@ async def create_organization(
     proxy_access: bool = True,
     sla_tier: Optional[str] = None,
     default_policy_set: Optional[str] = None,
-    created_by_user_id: Optional[str] = None
+    created_by_user_id: Optional[str] = None,
+    *,
+    commit: bool = True,
 ) -> Organization:
-    """Create a new organization"""
-    org = Organization(
+    """Create a new organization.
+
+    When created_by_user_id is set, owner OrganizationUser is required — failure
+    does not return a successful org without ownership (07I.5A.4-A2 MEDIUM-2).
+    Shared/core callers may pass commit=False and own the transaction.
+    """
+    from backend.services.tenant_provisioning import create_organization_uncommitted
+
+    org, _org_user = await create_organization_uncommitted(
+        db,
         name=name,
+        owner_user_id=created_by_user_id,
         plan=plan,
-        status="active",
         base_currency=base_currency,
         proxy_access=proxy_access,
         sla_tier=sla_tier,
-        default_policy_set=default_policy_set
+        default_policy_set=default_policy_set,
+        require_owner_membership=bool(created_by_user_id),
     )
-    db.add(org)
-    await db.commit()
-    await db.refresh(org)
-    
-    # If created_by_user_id provided, add user as org_admin
-    if created_by_user_id:
-        try:
-            user_uuid = uuid.UUID(created_by_user_id)
-            org_user = OrganizationUser(
-                org_id=org.id,
-                user_id=user_uuid,
-                role="org_admin",
-                status="active"
-            )
-            db.add(org_user)
-            await db.commit()
-        except (ValueError, Exception) as e:
-            logger.warning(f"Failed to add creator as org_admin: {e}")
-    
+    if commit:
+        await db.commit()
+        await db.refresh(org)
     logger.info(f"Created organization: {name} (ID: {org.id})")
     return org
 

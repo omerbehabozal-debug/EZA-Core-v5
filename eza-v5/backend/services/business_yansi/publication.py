@@ -108,10 +108,17 @@ async def publish_draft(db,business_id,user_id,draft_id,slug,revision):
     # Business → owner+verified reauth → Draft decision. Verification from DB snapshot, not ORM cache.
     # Policy A: authoritative checks use the locked projection; dirty Draft content is preserved
     # and is never silently published into the BusinessPublication or Draft lifecycle write.
+    # 07I.5A.4-B-R: shared eligibility — unverified brands cannot seal new public publishes;
+    # revoke-verified blocks NEW publishes only (legacy sealed rows/hashes unchanged).
     async with business_media_lock(db, business_id):
-        await require_locked_actor(
+        authz = await require_locked_actor(
             db, business_id, user_id, "owner", require_verified=True,
         )
+        from backend.services.business_yansi.brand_publication_eligibility import (
+            assert_brand_may_publish_public,
+        )
+        # Re-assert via shared helper (same verified rule; documents shared policy).
+        assert_brand_may_publish_public(authz)
         parked = {}
         draft = None
         primary = None

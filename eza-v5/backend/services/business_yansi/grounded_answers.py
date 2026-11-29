@@ -59,6 +59,10 @@ _ATTR_STEMS = ("garanti", "teslim", "odeme", "ödeme", "fiyat", "kargo", "taksit
 _COMMERCIAL = _ATTR_STEMS + ("ucret", "ücret", "ucretsiz", "ücretsiz", "dayanik", "dayanık", "gecirmez", "geçirmez")
 _ACTOR = {"satici", "satıcı", "musteri", "müşteri", "alici", "alıcı"}
 _STRUCTURED_FIELDS = ("product", "attribute", "value", "unit", "condition", "source_id")
+_CURRENCY = re.compile(
+    r"\b(?:tl|try|usd|eur|gbp|₺|\$|€)\b",
+    re.IGNORECASE,
+)
 
 MESSAGES = {
     "flag_off": "Bu yanıt yolu şu anda kapalı.",
@@ -327,16 +331,81 @@ def scopes_in(text):
     return found
 
 
+_CONDITION_CUES = {
+    "kosul", "kosullar", "eger", "yalnizca", "sadece", "varsa", "yoksa",
+    "fatura", "haric", "disinda", "sart", "gerekir", "gerektir", "uzar",
+}
+
+
+def _condition_like(sentence):
+    """Neighboring proviso / exception — not a second commercial value claim."""
+    tokens = _token_set(sentence)
+    if tokens & _CONDITION_CUES:
+        return True
+    return any(
+        token.startswith("kosul") or token.startswith("sart") or token.startswith("yalniz")
+        for token in tokens
+    )
+
+
+def _independent_value_claim(sentence, topics):
+    """True when a neighbor introduces its own commercial value (do not auto-merge)."""
+    nxt_topics = set(commercial_topics(sentence))
+    if nxt_topics and _numbers(sentence):
+        return True
+    if _CURRENCY.search(sentence or "") and _numbers(sentence):
+        return True
+    if nxt_topics and topics and not (nxt_topics & topics) and _numbers(sentence):
+        return True
+    return False
+
+
 def related_commercial_sentences(source_text, bound):
-    """Same-attribute sentences, plus a later scope sentence that does not name another attribute."""
+    """Same-attribute sentences, scope provisos, and contiguous condition neighbors.
+
+    Preceding condition lines (e.g. ``Yalnızca fatura ile.`` before ``İade yapılır.``)
+    stay attached. Section/paragraph breaks do not drop them when they remain
+    contiguous in ``source_sentences`` order.
+    """
     topics = set(commercial_topics(bound))
-    chosen = []
-    for sentence in source_sentences(source_text):
+    sentences = source_sentences(source_text)
+    chosen_set = set()
+    for sentence in sentences:
         shares = bool(topics and set(commercial_topics(sentence)) & topics)
         scope_only = bool(topics and scopes_in(sentence) and not commercial_topics(sentence))
         if sentence == bound or shares or scope_only:
-            chosen.append(sentence)
-    return chosen
+            chosen_set.add(sentence)
+    # Trailing + preceding condition neighbors for every chosen commercial line.
+    for index, sentence in enumerate(sentences):
+        if sentence not in chosen_set:
+            continue
+        cursor = index + 1
+        while cursor < len(sentences):
+            nxt = sentences[cursor]
+            if nxt in chosen_set:
+                cursor += 1
+                continue
+            if _independent_value_claim(nxt, topics):
+                break
+            if _condition_like(nxt) or (scopes_in(nxt) and not commercial_topics(nxt)):
+                chosen_set.add(nxt)
+                cursor += 1
+                continue
+            break
+        cursor = index - 1
+        while cursor >= 0:
+            prev = sentences[cursor]
+            if prev in chosen_set:
+                cursor -= 1
+                continue
+            if _independent_value_claim(prev, topics):
+                break
+            if _condition_like(prev) or (scopes_in(prev) and not commercial_topics(prev)):
+                chosen_set.add(prev)
+                cursor -= 1
+                continue
+            break
+    return [sentence for sentence in sentences if sentence in chosen_set]
 
 
 def resolve_span(source_text, bound, question):

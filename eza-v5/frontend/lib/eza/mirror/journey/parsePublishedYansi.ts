@@ -2,7 +2,7 @@
  * Public Yansı payload dispatcher (Stage 1 security fix).
  *
  * - No contractVersion → legacy V1 frozen parser only.
- * - contractVersion === yansi-publication-v2 → V2 only.
+ * - contractVersion === yansi-publication-v2 | yansi-publication-v2.1 → V2 family.
  * - Any other explicit contractVersion → reject (never V1 fallback).
  */
 
@@ -14,7 +14,7 @@ import {
   hasExplicitContractVersion,
   isYansiV2ContractMarker,
   parseYansiV2PublicationContract,
-  type YansiV2PublicationContract,
+  type YansiPublicationContractFamily,
 } from './yansiV2Publication';
 
 export type PublishedYansiV1 = {
@@ -24,7 +24,7 @@ export type PublishedYansiV1 = {
 
 export type PublishedYansiV2 = {
   contractFamily: 'v2';
-  contract: YansiV2PublicationContract;
+  contract: YansiPublicationContractFamily;
 };
 
 export type PublishedYansi = PublishedYansiV1 | PublishedYansiV2;

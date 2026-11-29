@@ -455,11 +455,21 @@ async def invite_user(
     - ONLY creates Invitation record
     - Returns invitation link with secure token
     """
+    from backend.services.production_org import check_user_organization_membership
+
     user_role = current_user.get("role", "")
     if user_role not in ["admin", "org_admin"]:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Only admins can invite users"
+        )
+
+    # API-key organization scope must match the path organization (07I.5A.4-A2 HIGH-2).
+    key_org = current_user.get("org_id") or current_user.get("company_id")
+    if key_org and str(key_org) != str(org_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail={"code": "cross_organization_scope_denied"},
         )
     
     # Verify organization exists
@@ -469,18 +479,34 @@ async def invite_user(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Organization not found"
         )
+
+    invited_by_user_id = current_user.get("user_id") or current_user.get("sub")
+    invited_by_str = str(invited_by_user_id) if invited_by_user_id else None
+
+    # org_admin may only invite into an organization they actively belong to.
+    # Do not trust JWT role alone for cross-tenant invites.
+    if user_role == "org_admin":
+        if not invited_by_str or invited_by_str == "bootstrap":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "organization_membership_required"},
+            )
+        is_member = await check_user_organization_membership(db, invited_by_str, org_id)
+        if not is_member:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail={"code": "cross_organization_invite_denied"},
+            )
     
     from backend.services.production_invitation import create_invitation
     
     try:
-        invited_by_user_id = current_user.get("user_id") or current_user.get("sub")
-        
         invitation = await create_invitation(
             db=db,
             email=request.email,
             organization_id=org_id,
             role=request.role,
-            invited_by_user_id=str(invited_by_user_id) if invited_by_user_id else None
+            invited_by_user_id=invited_by_str
         )
         
         # Generate invitation link (frontend will construct full URL)

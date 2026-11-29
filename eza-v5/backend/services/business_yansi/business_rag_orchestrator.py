@@ -291,6 +291,14 @@ async def run_business_rag(
         db=None if sibling_loader is not None else db,
         **({"token_budget": token_budget} if token_budget is not None else {}),
     )
+    if package.get("reason") == "sibling_unavailable":
+        return _result(
+            "retrieval_unavailable",
+            reason="retrieval_unavailable",
+            package_status=package.get("status"),
+            retrieval_mode=mode,
+            usage=_usage(embedding_calls, embedding_tokens, 0, None),
+        )
     if package.get("status") != "ready":
         return _result(
             "no_information",

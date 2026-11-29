@@ -77,6 +77,11 @@ class AuthoritySnapshot:
     user_id: uuid.UUID
     user_active: bool
     role: str
+    product_kind: str | None = None
+    product_revision: int | None = None
+    actor_realm: str | None = None
+    workflow_mode: str | None = None
+    workflow_revision: int | None = None
 
 
 def sorted_authority_user_ids(*user_ids: object) -> list[uuid.UUID]:
@@ -112,6 +117,11 @@ async def require_locked_actor(
     actor_key = uid(actor_id)
     user_keys = sorted_authority_user_ids(actor_key, *extra_user_ids)
 
+    from backend.auth.identity_realm import REALM_PLATFORM
+    from backend.services.business_yansi.product_authorization import (
+        assert_actor_realm_for_product,
+    )
+
     with db.no_autoflush:
         brand_locked = await db.execute(
             select(
@@ -119,6 +129,10 @@ async def require_locked_actor(
                 BusinessProfile.status,
                 BusinessProfile.verified,
                 BusinessProfile.official,
+                BusinessProfile.product_kind,
+                BusinessProfile.product_revision,
+                BusinessProfile.workflow_mode,
+                BusinessProfile.workflow_revision,
             )
             .where(BusinessProfile.id == business_key)
             .with_for_update()
@@ -135,7 +149,9 @@ async def require_locked_actor(
         users: dict[uuid.UUID, object] = {}
         for user_key in user_keys:
             user_locked = await db.execute(
-                select(User.id, User.is_active).where(User.id == user_key).with_for_update()
+                select(User.id, User.is_active, User.identity_realm)
+                .where(User.id == user_key)
+                .with_for_update()
             )
             users[user_key] = user_locked.one_or_none()
 
@@ -165,6 +181,10 @@ async def require_locked_actor(
         fail("business_access_denied", 403)
     if brand is None or organization is None or organization.status != "active" or brand.status != "active":
         fail("business_not_found", 404)
+    actor_realm = getattr(actor_user, "identity_realm", None) or REALM_PLATFORM
+    assert_actor_realm_for_product(
+        product_kind=brand.product_kind, actor_realm=actor_realm
+    )
     if actor_member is None or ROLES.get(actor_member.role, 0) < ROLES[minimum]:
         fail("business_access_denied", 403)
     if require_verified and not bool(brand.verified):
@@ -179,6 +199,11 @@ async def require_locked_actor(
         user_id=actor_user.id,
         user_active=bool(actor_user.is_active),
         role=str(actor_member.role),
+        product_kind=brand.product_kind,
+        product_revision=brand.product_revision,
+        actor_realm=str(actor_realm),
+        workflow_mode=brand.workflow_mode,
+        workflow_revision=brand.workflow_revision,
     )
 
 

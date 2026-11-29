@@ -44,19 +44,24 @@ async def create_user(
     is_active: bool = True,
     is_internal_test_user: bool = False,
     public_display_name: str | None = None,
+    identity_realm: str = "platform",
     commit: bool = True,
 ) -> User:
     """Create a new user. password=None → social-only account (Phase 8.7.1).
 
     commit=False flushes only (Phase 8.7.2 social txn with identity insert).
+    identity_realm is server-controlled; clients cannot set it via public APIs.
     """
+    from backend.auth.identity_realm import normalize_identity_realm
+
     try:
         logger.info(f"[create_user] Step 1: Normalizing email: {email}")
         # Normalize email (lowercase and trim)
         normalized_email = normalize_email(email)
+        realm = normalize_identity_realm(identity_realm)
         logger.info(f"[create_user] Step 2: Normalized email: {normalized_email}")
         
-        # Check if user already exists
+        # Check if user already exists (global email uniqueness still in force).
         logger.info(f"[create_user] Step 3: Checking if user already exists...")
         result = await db.execute(
             select(User).options(production_users_safe_load()).where(User.email == normalized_email)
@@ -68,9 +73,13 @@ async def create_user(
         logger.info(f"[create_user] Step 4: User does not exist, proceeding...")
         
         password_hash = None
-        if password is not None and str(password):
+        if password is not None:
+            from backend.auth.password_policy import validate_new_password
+
+            # Social-only accounts must pass password=None (not empty string).
+            validated = validate_new_password(password)
             logger.info(f"[create_user] Step 5: Hashing password...")
-            password_hash = hash_password(password)
+            password_hash = hash_password(validated)
             logger.info(f"[create_user] Step 6: Password hashed. Length: {len(password_hash)}")
         else:
             logger.info(f"[create_user] Step 5-6: Social-only user (no password hash)")
@@ -81,6 +90,7 @@ async def create_user(
             email=normalized_email,
             password_hash=password_hash,
             role=role,
+            identity_realm=realm,
             is_active=is_active,
             is_internal_test_user=is_internal_test_user,
             public_display_name=public_display_name,
@@ -114,6 +124,16 @@ async def create_user(
 
 _AUTH_USER_SQL = text(
     """
+    SELECT id, email, password_hash, role, is_active, identity_realm
+    FROM production_users
+    WHERE lower(email) = :email AND identity_realm = :realm
+    LIMIT 1
+    """
+)
+
+# Legacy DBs / pre-migration fallback — platform-only ambiguous email path.
+_AUTH_USER_SQL_LEGACY = text(
+    """
     SELECT id, email, password_hash, role, is_active
     FROM production_users
     WHERE lower(email) = :email
@@ -122,11 +142,45 @@ _AUTH_USER_SQL = text(
 )
 
 
-async def load_user_for_auth(db: AsyncSession, email: str) -> Optional[User]:
-    """Load login fields without SELECT * — skips unmigrated honorific."""
+async def load_user_for_auth(
+    db: AsyncSession,
+    email: str,
+    *,
+    identity_realm: str = "platform",
+) -> Optional[User]:
+    """Load login fields without SELECT * — skips unmigrated honorific.
+
+    Always realm-scoped. Never selects across identity realms by email alone.
+    """
+    from backend.auth.identity_realm import REALM_PLATFORM, normalize_identity_realm
+
     normalized_email = normalize_email(email)
-    result = await db.execute(_AUTH_USER_SQL, {"email": normalized_email})
-    row = result.mappings().first()
+    realm = normalize_identity_realm(identity_realm)
+    try:
+        result = await db.execute(
+            _AUTH_USER_SQL, {"email": normalized_email, "realm": realm}
+        )
+        row = result.mappings().first()
+    except Exception:
+        # Column may be absent before migration — only allow platform fallback.
+        if realm != REALM_PLATFORM:
+            return None
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        result = await db.execute(_AUTH_USER_SQL_LEGACY, {"email": normalized_email})
+        row = result.mappings().first()
+        if row is None:
+            return None
+        return User(
+            id=row["id"],
+            email=row["email"],
+            password_hash=row["password_hash"],
+            role=row["role"],
+            identity_realm=REALM_PLATFORM,
+            is_active=True if row["is_active"] is None else bool(row["is_active"]),
+        )
     if row is None:
         return None
     # Pass id in the constructor so JWT sub is the DB id, not a new uuid4.
@@ -135,6 +189,7 @@ async def load_user_for_auth(db: AsyncSession, email: str) -> Optional[User]:
         email=row["email"],
         password_hash=row["password_hash"],
         role=row["role"],
+        identity_realm=row.get("identity_realm") or realm,
         is_active=True if row["is_active"] is None else bool(row["is_active"]),
     )
 
@@ -568,13 +623,17 @@ async def clear_public_avatar_authoritative(db: AsyncSession, user_id: str) -> i
 async def authenticate_user(
     db: AsyncSession,
     email: str,
-    password: str
+    password: str,
+    *,
+    identity_realm: str = "platform",
 ) -> Optional[User]:
-    """Authenticate user by email and password"""
+    """Authenticate user by email and password within an explicit identity realm."""
     try:
         # Normalize email (lowercase and trim)
         normalized_email = normalize_email(email)
-        user = await load_user_for_auth(db, normalized_email)
+        user = await load_user_for_auth(
+            db, normalized_email, identity_realm=identity_realm
+        )
         
         if not user:
             logger.debug(f"Authentication failed: User not found for email {normalized_email}")
@@ -617,15 +676,18 @@ async def authenticate_user(
 
 
 async def get_user_by_id(db: AsyncSession, user_id: str) -> Optional[User]:
-    """Get user by UUID"""
+    """Get user by UUID from authoritative DB state (refresh stale identity map)."""
     import uuid
     try:
         user_uuid = uuid.UUID(user_id)
     except ValueError:
         return None
-    
+
     result = await db.execute(
-        select(User).options(production_users_safe_load()).where(User.id == user_uuid)
+        select(User)
+        .options(production_users_safe_load())
+        .where(User.id == user_uuid)
+        .execution_options(populate_existing=True)
     )
     return result.scalar_one_or_none()
 
@@ -633,25 +695,35 @@ async def get_user_by_id(db: AsyncSession, user_id: str) -> Optional[User]:
 async def reset_user_password(
     db: AsyncSession,
     email: str,
-    new_password: str
+    new_password: str,
+    *,
+    identity_realm: str = "platform",
 ) -> bool:
-    """Reset user password by email"""
+    """Reset user password by email within an explicit identity realm."""
+    from backend.auth.identity_realm import normalize_identity_realm
+
     try:
         # Normalize email (lowercase and trim)
         normalized_email = normalize_email(email)
-        
-        # Try exact match first (for normalized emails)
+        realm = normalize_identity_realm(identity_realm)
+
+        # Realm-scoped exact match first (for normalized emails)
         result = await db.execute(
-            select(User).options(production_users_safe_load()).where(User.email == normalized_email)
+            select(User)
+            .options(production_users_safe_load())
+            .where(User.email == normalized_email, User.identity_realm == realm)
         )
         user = result.scalar_one_or_none()
         
-        # If not found, try case-insensitive search (for legacy emails)
+        # If not found, try case-insensitive search within the same realm
         if not user:
             result = await db.execute(
                 select(User)
                 .options(production_users_safe_load())
-                .where(func.lower(User.email) == normalized_email)
+                .where(
+                    func.lower(User.email) == normalized_email,
+                    User.identity_realm == realm,
+                )
             )
             user = result.scalar_one_or_none()
             
@@ -663,9 +735,12 @@ async def reset_user_password(
         if not user:
             logger.warning(f"Password reset failed: User not found for email {normalized_email}")
             return False
-        
+
+        from backend.auth.password_policy import validate_new_password
+
+        validated = validate_new_password(new_password)
         # Hash the new password
-        new_hash = hash_password(new_password)
+        new_hash = hash_password(validated)
         logger.debug(f"Password reset: Generated hash for {normalized_email} (length: {len(new_hash)})")
         
         # Store old hash for comparison
@@ -683,7 +758,7 @@ async def reset_user_password(
             return False
         
         # Test password verification
-        if verify_password(new_password, user.password_hash):
+        if verify_password(validated, user.password_hash):
             logger.info(f"Password reset successful for user: {normalized_email}")
             return True
         else:
@@ -691,6 +766,10 @@ async def reset_user_password(
             await db.rollback()
             return False
     except Exception as e:
+        from fastapi import HTTPException
+
+        if isinstance(e, HTTPException):
+            raise
         logger.exception(f"Password reset error for {email}: {e}")
         await db.rollback()
         return False
@@ -711,31 +790,66 @@ async def check_bootstrap_allowed(db: AsyncSession) -> bool:
 
 
 def create_access_token(user: User, expires_in_hours: int = 8) -> str:
-    """Create JWT access token for user"""
+    """Create platform JWT access token (realm + audience stamped)."""
+    return create_access_token_for_realm(
+        user, realm="platform", expires_in_hours=expires_in_hours
+    )
+
+
+def create_access_token_for_realm(
+    user: User,
+    *,
+    realm: str,
+    session_id: str | None = None,
+    expires_in_hours: int = 8,
+) -> str:
+    """Create a realm-stamped access token. Client cannot choose realm/audience."""
+    from backend.auth.identity_realm import (
+        ACCESS_TOKEN_TYPE,
+        REALM_CORPORATE,
+        TOKEN_ISSUER,
+        audience_for_realm,
+        normalize_identity_realm,
+    )
+
     try:
         settings = get_settings()
         jwt_secret = resolve_jwt_secret(settings)
         logger.debug(f"Using JWT_SECRET (length: {len(jwt_secret) if jwt_secret else 0})")
-        
+
+        token_realm = normalize_identity_realm(realm)
+        user_realm = getattr(user, "identity_realm", None) or "platform"
+        if normalize_identity_realm(user_realm) != token_realm:
+            raise ValueError("token_realm_mismatch")
+        if token_realm == REALM_CORPORATE and not session_id:
+            raise ValueError("corporate_session_required")
+
         expire = datetime.utcnow() + timedelta(hours=expires_in_hours)
-        
         payload = {
-            "sub": str(user.id),  # UUID as string
+            "sub": str(user.id),
             "user_id": str(user.id),
             "role": user.role,
             "email": user.email,
             "exp": expire,
             "iat": datetime.utcnow(),
-            "type": "access"
+            "type": ACCESS_TOKEN_TYPE,
+            "realm": token_realm,
+            "aud": audience_for_realm(token_realm),
+            "iss": TOKEN_ISSUER,
         }
-        
+        if session_id:
+            payload["sid"] = str(session_id)
+
         try:
             encoded_jwt = jwt.encode(
                 payload,
                 jwt_secret,
-                algorithm="HS256"
+                algorithm="HS256",
             )
-            logger.debug(f"JWT token created for user {user.id} with role {user.role} (token length: {len(encoded_jwt)})")
+            logger.debug(
+                f"JWT token created for user {user.id} realm={token_realm} "
+                f"(token length: {len(encoded_jwt)})"
+            )
             return encoded_jwt
         except Exception as encode_error:
             logger.error(f"JWT encode error: {encode_error}")
@@ -745,7 +859,6 @@ def create_access_token(user: User, expires_in_hours: int = 8) -> str:
     except RuntimeError:
         raise
     except ValueError:
-        # Re-raise ValueError as-is
         raise
     except Exception as e:
         logger.exception(f"Error creating access token: {e}")

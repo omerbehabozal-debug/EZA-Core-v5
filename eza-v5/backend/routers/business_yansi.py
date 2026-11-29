@@ -55,6 +55,10 @@ class Verify(Body):
 class Member(Body):
     userId: uuid.UUID
     role: Literal['editor','viewer']
+class MemberCapabilityMutation(Body):
+    capability: str=Field(min_length=1,max_length=64)
+    # Strict int — reject bool/float/str coercion at the HTTP boundary (07I.5A.2-B).
+    expectedPermissionRevision: int=Field(ge=1,strict=True)
 class VideoImport(Body):
     url: str=Field(min_length=8,max_length=1000)
     title: str=Field(default='',max_length=160)
@@ -283,12 +287,43 @@ async def overview(business_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_c
     does not need to load knowledge/drafts lists first."""
     user,business=await manager(db,claims,business_id)
     from backend.models.mirror_network import MirrorNetworkNode
+    from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
     rows=(await db.execute(select(BusinessPublication,MirrorNetworkNode.visibility).join(MirrorNetworkNode,MirrorNetworkNode.slug==BusinessPublication.slug).where(BusinessPublication.business_id==business_id))).all()
     publications=[{**record(row),'visibility':visibility} for row,visibility in rows]
+    v2_published=await db.scalar(
+        select(func.count()).select_from(YansiV2ConversationDraft).where(
+            YansiV2ConversationDraft.business_id==business_id,
+            YansiV2ConversationDraft.status=='published',
+        )
+    )
+    # Avoid double-count when a V2 draft also has a legacy BusinessPublication row.
+    v2_slugs=set()
+    v2_node_ids=list(await db.scalars(
+        select(YansiV2ConversationDraft.published_node_id).where(
+            YansiV2ConversationDraft.business_id==business_id,
+            YansiV2ConversationDraft.status=='published',
+            YansiV2ConversationDraft.published_node_id.is_not(None),
+        )
+    ))
+    if v2_node_ids:
+        v2_slugs={str(slug) for slug in await db.scalars(
+            select(MirrorNetworkNode.slug).where(MirrorNetworkNode.id.in_(v2_node_ids))
+        )}
+    legacy_only_public=sum(
+        1 for row,visibility in rows
+        if visibility=='public' and str(getattr(row,'slug','')) not in v2_slugs
+    )
+    published_count=int(v2_published or 0)+int(legacy_only_public)
     draft_count=await db.scalar(
         select(func.count()).select_from(BusinessYansiDraft).where(
             BusinessYansiDraft.business_id==business_id,
             BusinessYansiDraft.status!='published',
+        )
+    )
+    v2_open=await db.scalar(
+        select(func.count()).select_from(YansiV2ConversationDraft).where(
+            YansiV2ConversationDraft.business_id==business_id,
+            YansiV2ConversationDraft.status.in_(('draft','review','approved')),
         )
     )
     knowledge_count=await db.scalar(
@@ -303,7 +338,8 @@ async def overview(business_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_c
         'role':(await db.get(BusinessMember,(business_id,user.id))).role,
         'publications':publications,
         'stats':{
-            'draftCount':int(draft_count or 0),
+            'draftCount':int(draft_count or 0)+int(v2_open or 0),
+            'publishedCount':published_count,
             'usableKnowledgeCount':int(knowledge_count or 0),
         },
     }
@@ -329,6 +365,27 @@ async def member(business_id:uuid.UUID,body:Member,db=Depends(get_db),claims=Dep
     user,_=await manager(db,claims,business_id,'owner')
     row=await assign_member_role(db,business_id,user.id,body.userId,body.role)
     return await recorded(db,row)
+@router.get('/{business_id}/members/{user_id}/capabilities')
+async def member_capabilities(business_id:uuid.UUID,user_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_current_user)):
+    from backend.services.business_yansi import tenant_capabilities as tcap
+    user=await svc.actor(db,claims)
+    return await tcap.read_member_capabilities(db,business_id,user.id,user_id)
+@router.post('/{business_id}/members/{user_id}/capabilities/grant')
+async def member_capability_grant(business_id:uuid.UUID,user_id:uuid.UUID,body:MemberCapabilityMutation,db=Depends(get_db),claims=Depends(get_current_user)):
+    from backend.services.business_yansi import tenant_capabilities as tcap
+    user=await svc.actor(db,claims)
+    return await tcap.grant_member_capability(
+        db,business_id,user.id,user_id,body.capability,
+        expected_permission_revision=body.expectedPermissionRevision,
+    )
+@router.post('/{business_id}/members/{user_id}/capabilities/revoke')
+async def member_capability_revoke(business_id:uuid.UUID,user_id:uuid.UUID,body:MemberCapabilityMutation,db=Depends(get_db),claims=Depends(get_current_user)):
+    from backend.services.business_yansi import tenant_capabilities as tcap
+    user=await svc.actor(db,claims)
+    return await tcap.revoke_member_capability(
+        db,business_id,user.id,user_id,body.capability,
+        expected_permission_revision=body.expectedPermissionRevision,
+    )
 def _asset_payload(body):
     return {'asset_type':body.assetType,'title':body.title,'caption':body.caption,'public_allowed':body.publicAllowed,'locator':body.locator,'latitude':body.latitude,'longitude':body.longitude,'revision':getattr(body,'revision',None)}
 async def _read_image(upload:UploadFile):

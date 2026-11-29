@@ -677,7 +677,13 @@ async def test_same_business_different_yansi_packages(enabled):
         }]
         return {
             "ok": True,
-            "output": json.dumps({"answer": "WX-100 garantisi 2 yıldır.", "source_refs": refs}, ensure_ascii=False),
+            "output": json.dumps(
+                {
+                    "answer": "WX-100 için garanti 2 yıldır. Koşullar: fatura gerekir.",
+                    "source_refs": refs,
+                },
+                ensure_ascii=False,
+            ),
             "usage": {"prompt_tokens": 10, "completion_tokens": 5},
         }
 
@@ -809,7 +815,13 @@ async def test_hidden_source_not_in_display(enabled):
         }]
         return {
             "ok": True,
-            "output": json.dumps({"answer": "Garanti 2 yıldır.", "source_refs": refs}, ensure_ascii=False),
+            "output": json.dumps(
+                {
+                    "answer": "WX-100 için garanti 2 yıldır. Koşullar: fatura gerekir.",
+                    "source_refs": refs,
+                },
+                ensure_ascii=False,
+            ),
             "usage": {"prompt_tokens": 8, "completion_tokens": 4},
         }
 
@@ -865,7 +877,10 @@ async def test_v1_run_business_rag_unchanged_without_allowlist(enabled):
         }]
         return {
             "ok": True,
-            "output": json.dumps({"answer": "Garanti iki yıl.", "source_refs": refs}, ensure_ascii=False),
+            "output": json.dumps(
+                {"answer": "WX-100 için garanti 2 yıldır.", "source_refs": refs},
+                ensure_ascii=False,
+            ),
             "usage": {"prompt_tokens": 10, "completion_tokens": 4},
         }
 

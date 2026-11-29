@@ -72,10 +72,12 @@ def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
     jwt_secret = resolve_jwt_secret(settings)
     
     try:
+        # Audience/realm are enforced in get_user_from_token (platform vs corporate).
         payload = jwt.decode(
             token,
             jwt_secret,
-            algorithms=["HS256"]
+            algorithms=["HS256"],
+            options={"verify_aud": False},
         )
         
         # Log token expiry info for debugging
@@ -114,31 +116,100 @@ def decode_jwt(token: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def get_user_from_token(token: str) -> Optional[Dict[str, Any]]:
+def get_user_from_token(
+    token: str,
+    *,
+    expected_realm: str | None = "platform",
+    allow_legacy_platform: bool = True,
+) -> Optional[Dict[str, Any]]:
     """
-    Extract user information from JWT token
-    
-    Args:
-        token: JWT token string
-    
-    Returns:
-        Dict with user_id (UUID string) and role, or None if invalid
+    Extract user information from JWT token with realm/audience boundary checks.
+
+    expected_realm:
+      - "platform": accept new platform tokens; optionally legacy tokens without realm
+      - "corporate": require corporate realm + audience + session id claim
+      - None: return raw claims after signature/exp/type checks (tests only)
+
+    Corporate tokens are never accepted as platform credentials.
+    Legacy tokens without realm are never accepted as Corporate credentials.
     """
+    from backend.auth.identity_realm import (
+        ACCESS_TOKEN_TYPE,
+        AUD_CORPORATE,
+        AUD_PLATFORM,
+        REALM_CORPORATE,
+        REALM_PLATFORM,
+        TOKEN_ISSUER,
+        normalize_identity_realm,
+        IdentityRealmError,
+    )
+
     payload = decode_jwt(token)
     if payload is None:
         return None
-    
+
     user_id = payload.get("sub") or payload.get("user_id")
     role = payload.get("role")
-    
+    token_type = payload.get("type")
     if not user_id or not role:
         return None
-    
-    # Return UUID as string (no conversion to int)
+    if token_type is not None and token_type != ACCESS_TOKEN_TYPE:
+        return None
+
+    raw_realm = payload.get("realm")
+    raw_aud = payload.get("aud")
+    raw_iss = payload.get("iss")
+    sid = payload.get("sid")
+
+    # Reject client-controlled nonsense early.
+    if "realm" in payload and raw_realm is None:
+        return None
+
+    try:
+        if raw_realm is not None and raw_realm != "":
+            realm = normalize_identity_realm(raw_realm)
+        else:
+            realm = None
+    except IdentityRealmError:
+        return None
+
+    if expected_realm == REALM_PLATFORM or expected_realm == "platform":
+        if realm == REALM_CORPORATE or raw_aud == AUD_CORPORATE:
+            return None
+        if realm is None:
+            if not allow_legacy_platform:
+                return None
+            realm = REALM_PLATFORM
+        elif realm != REALM_PLATFORM:
+            return None
+        if raw_aud is not None and raw_aud != AUD_PLATFORM:
+            return None
+        if raw_iss is not None and raw_iss != TOKEN_ISSUER:
+            return None
+    elif expected_realm == REALM_CORPORATE or expected_realm == "corporate":
+        if realm != REALM_CORPORATE:
+            return None
+        if raw_aud != AUD_CORPORATE:
+            return None
+        if raw_iss != TOKEN_ISSUER:
+            return None
+        if not sid:
+            return None
+    elif expected_realm is None:
+        if realm is None:
+            realm = REALM_PLATFORM
+    else:
+        return None
+
     return {
         "user_id": str(user_id),
-        "sub": str(user_id),  # Alias for compatibility
+        "sub": str(user_id),
         "role": role,
-        "email": payload.get("email")  # Optional
+        "email": payload.get("email"),
+        "realm": realm,
+        "aud": raw_aud,
+        "iss": raw_iss,
+        "sid": str(sid) if sid else None,
+        "type": token_type or ACCESS_TOKEN_TYPE,
     }
 

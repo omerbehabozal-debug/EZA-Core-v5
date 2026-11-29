@@ -149,6 +149,7 @@ describe('04D answer client', () => {
     expect(result.ok).toBe(true);
     if (result.ok) {
       expect(result.appendToLiveHistory).toBe(true);
+      expect(result.includeInProviderHistory).toBe(true);
       expect(result.status).toBe('answered');
     }
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain(

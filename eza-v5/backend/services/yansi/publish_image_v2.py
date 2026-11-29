@@ -467,6 +467,13 @@ async def publish_single_image_grounded_v2(
         idempotency_key = key
 
     business, actor = await _lock_owner_context(db, biz, actor_id)
+    from backend.services.business_yansi.brand_publication_eligibility import (
+        public_publish_block_reason,
+    )
+
+    blocked = public_publish_block_reason(business)
+    if blocked is not None:
+        raise ImagePublishV2Error(blocked)
     asset = await _load_asset_for_update(db, asset_uuid)
     asset = assert_image_asset_publishable(
         asset,

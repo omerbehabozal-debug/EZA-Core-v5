@@ -87,7 +87,7 @@ async def test_product_question_returns_a_natural_answer_once(enabled):
         return {
             "ok": True,
             "output": json.dumps({
-                "answer": "WX-100 için garanti iki yıldır.",
+                "answer": "Garanti 2 yıldır.",
                 "source_refs": _refs([warranty]),
             }, ensure_ascii=False),
             "usage": {"prompt_tokens": 20, "completion_tokens": 8},
@@ -102,7 +102,7 @@ async def test_product_question_returns_a_natural_answer_once(enabled):
         provider=provider,
     )
     assert found["status"] == "answered"
-    assert found["assistant_answer"] == "WX-100 için garanti iki yıldır."
+    assert found["assistant_answer"] == "Garanti 2 yıldır."
     assert found["business_grounded"] is True
     assert found["sources"][0]["title"] == "WX-100"
     assert "text" not in found["sources"][0]
@@ -132,7 +132,7 @@ async def test_warranty_exception_and_several_topics_reach_the_provider(enabled)
         return {
             "ok": True,
             "output": json.dumps({
-                "answer": "WX-100 pamuk kumaşlıdır. Garantisi iki yıldır ve ticari kullanımda geçerli değildir.",
+                "answer": "Kumaşı pamuktur. Garanti 2 yıldır. Ticari kullanımda garanti geçerli değildir.",
                 "source_refs": _refs([warranty, exception, cloth]),
             }, ensure_ascii=False),
             "usage": {"prompt_tokens": 30, "completion_tokens": 16},
@@ -150,7 +150,7 @@ async def test_warranty_exception_and_several_topics_reach_the_provider(enabled)
         lexical_only=True,
     )
     assert found["status"] == "answered"
-    assert "pamuk" in found["answer"] and "ticari kullanımda" in found["answer"]
+    assert "pamuk" in found["answer"].lower() and "ticari kullanımda" in found["answer"].lower()
     assert "geçerli değildir" in seen["prompt"]
     assert "Kumaşı pamuktur." in seen["prompt"]
     assert found["usage"]["answer_calls"] == 1
@@ -169,7 +169,7 @@ async def test_follow_up_uses_server_stamp_and_a_new_code_replaces_it(enabled):
         return {"results": rows, "reason": None, "errors": [], "notices": []}
 
     async def provider(prompt, *, timeout, max_tokens):
-        answer = "WX-100 için garanti iki yıldır." if "WX-100" in prompt else "WX-200 için garanti dokuz yıldır."
+        answer = "Garanti 2 yıldır." if "WX-100" in prompt else "Garanti 9 yıldır."
         refs = _refs([current] if "WX-100" in prompt else [other])
         return {
             "ok": True,
@@ -193,7 +193,7 @@ async def test_follow_up_uses_server_stamp_and_a_new_code_replaces_it(enabled):
     )
     assert queries[0].startswith("WX-100 ")
     assert "WX-200" not in queries[0]
-    assert followed["answer"] == "WX-100 için garanti iki yıldır."
+    assert followed["answer"] == "Garanti 2 yıldır."
     switched = await run_business_rag(
         DB(), BRAND, "WX-200 garantisi kaç yıl?",
         product_context={"product_code": "WX-100"},
@@ -204,7 +204,7 @@ async def test_follow_up_uses_server_stamp_and_a_new_code_replaces_it(enabled):
         lexical_only=True,
     )
     assert queries[1] == "WX-200 garantisi kaç yıl?"
-    assert switched["answer"] == "WX-200 için garanti dokuz yıldır."
+    assert switched["answer"] == "Garanti 9 yıldır."
 
 
 @pytest.mark.asyncio

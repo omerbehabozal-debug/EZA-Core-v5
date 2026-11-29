@@ -20,6 +20,8 @@ from pydantic import (
 )
 
 CONTRACT_VERSION = 'yansi-publication-v2'
+CONTRACT_VERSION_V21 = 'yansi-publication-v2.1'
+SUPPORTED_CONTRACT_VERSIONS = frozenset({CONTRACT_VERSION, CONTRACT_VERSION_V21})
 ResponsePolicy = Literal['open', 'grounded']
 ContentKind = Literal['conversation', 'image', 'video', 'mixed']
 
@@ -274,6 +276,55 @@ class PublicationContractV2(Strict):
         return self
 
 
+class AnswerPolicySeal(Strict):
+    """Sealed answer-policy object embedded in yansi-publication-v2.1."""
+
+    schemaVersion: Literal['business-answer-policy-v1']
+    mode: Literal['flexible_grounded', 'strict_grounded']
+
+
+class PublicationContractV21(Strict):
+    """Dual Mode publication contract. Writer activation stays closed in 07I.5A.1."""
+
+    contractVersion: Literal['yansi-publication-v2.1']
+    nodeId: UuidStr
+    responsePolicy: ResponsePolicy
+    contentKind: ContentKind
+    contentManifest: ContentManifest
+    manifestHash: Sha256Hex
+    contractHash: Sha256Hex
+    knowledgeBundleVersionRef: Annotated[
+        str, StringConstraints(min_length=1, max_length=MAX_BUNDLE_REF, strip_whitespace=False)
+    ] | None = None
+    knowledgeBundleHash: Sha256Hex | None = None
+    answerPolicy: AnswerPolicySeal
+    publicationVersion: int = Field(ge=1, le=1_000_000)
+    approvalMetadata: ApprovalMetadata | None = None
+
+    @model_validator(mode='after')
+    def policy_and_kind(self):
+        assert_no_private_keys(self.model_dump(mode='json'))
+        if not isinstance(self.publicationVersion, int) or isinstance(self.publicationVersion, bool):
+            raise ValueError('publication_version_not_int')
+        if self.responsePolicy == 'grounded' and not self.knowledgeBundleVersionRef:
+            raise ValueError('grounded_requires_knowledge_bundle')
+        if self.responsePolicy == 'grounded' and not self.knowledgeBundleHash:
+            raise ValueError('grounded_requires_knowledge_bundle_hash')
+        types = {block.type for block in self.contentManifest.blocks}
+        if self.contentKind == 'conversation' and types not in (
+            {'conversation'},
+            {'frozen_conversation'},
+        ):
+            raise ValueError('content_kind_mismatch')
+        if self.contentKind == 'image' and types != {'image'}:
+            raise ValueError('content_kind_mismatch')
+        if self.contentKind == 'video' and types != {'video'}:
+            raise ValueError('content_kind_mismatch')
+        if self.contentKind == 'mixed' and len(types) < 2:
+            raise ValueError('content_kind_mismatch')
+        return self
+
+
 # Future publish writer contract (Stage 2+): before sealing a version row,
 # resolve each block.assetId to the authorized tenant asset and prove that
 # image contentPath / video href address that same asset. Do not trust client paths alone.
@@ -281,3 +332,6 @@ WRITER_ASSET_AUTHORITY_RULE = (
     'Publish writers must verify assetId and media address belong to the same '
     'authorized entity before persisting a V2 publication version.'
 )
+
+# Dual Mode v2.1 writers stay closed until a later stage explicitly enables them.
+V21_WRITER_ACTIVATION_ENABLED = False

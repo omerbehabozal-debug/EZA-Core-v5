@@ -137,16 +137,32 @@ async def validate_invitation_token(
 async def accept_invitation(
     db: AsyncSession,
     invitation: Invitation,
-    user_id: str
+    user_id: str,
+    *,
+    commit: bool = True,
 ) -> OrganizationUser:
     """
-    Accept invitation and create OrganizationUser
-    Called after User is created during registration
+    Accept invitation and create OrganizationUser.
+    Locks the invitation row so concurrent acceptance cannot double-grant.
+    commit=False flushes only for caller-owned registration transactions.
     """
     try:
         user_uuid = uuid.UUID(user_id)
     except ValueError:
         raise ValueError(f"Invalid user ID: {user_id}")
+
+    locked = await db.scalar(
+        select(Invitation).where(Invitation.id == invitation.id).with_for_update()
+    )
+    if locked is None:
+        raise ValueError("Invitation not found")
+    if locked.status != "invited":
+        raise ValueError("Invitation already used or expired")
+    if locked.expires_at and locked.expires_at.replace(tzinfo=None) < datetime.utcnow():
+        locked.status = "expired"
+        if commit:
+            await db.commit()
+        raise ValueError("Invitation has expired")
     
     # Verify email matches
     user_result = await db.execute(
@@ -159,26 +175,40 @@ async def accept_invitation(
     
     # Normalize and compare emails
     from backend.services.production_auth import normalize_email
-    if normalize_email(user.email) != normalize_email(invitation.email):
+    if normalize_email(user.email) != normalize_email(locked.email):
         raise ValueError("User email does not match invitation email")
+
+    existing_member = await db.scalar(
+        select(OrganizationUser).where(
+            and_(
+                OrganizationUser.org_id == locked.organization_id,
+                OrganizationUser.user_id == user_uuid,
+            )
+        )
+    )
+    if existing_member is not None:
+        raise ValueError("User is already a member of this organization")
     
     # Create OrganizationUser
     org_user = OrganizationUser(
-        org_id=invitation.organization_id,
+        org_id=locked.organization_id,
         user_id=user_uuid,
-        role=invitation.role,
+        role=locked.role,
         status="active"  # Always active when created from invitation
     )
     db.add(org_user)
     
     # Mark invitation as accepted
-    invitation.status = "accepted"
-    invitation.accepted_at = datetime.utcnow()
+    locked.status = "accepted"
+    locked.accepted_at = datetime.utcnow()
+
+    if commit:
+        await db.commit()
+        await db.refresh(org_user)
+    else:
+        await db.flush()
     
-    await db.commit()
-    await db.refresh(org_user)
-    
-    logger.info(f"[Invitation] Accepted invitation {invitation.id} by user {user_id}")
+    logger.info(f"[Invitation] Accepted invitation {locked.id} by user {user_id}")
     
     return org_user
 

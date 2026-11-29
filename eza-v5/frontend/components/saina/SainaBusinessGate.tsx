@@ -255,7 +255,10 @@ export default function SainaBusinessGate({
 
           {user && onSubmitApplication && (
             <form className="biz-form biz-gate-form" onSubmit={(e) => void handleApply(e)}>
-              <h2 className="biz-section-title">Markanızı BiligN&apos;e ekleyin</h2>
+              <h2 className="biz-section-title" data-testid="biz-marka-olustur-title">
+                Marka Oluştur
+              </h2>
+              <p className="biz-section-lead">Markanızı BiligN&apos;e ekleyin</p>
               <p className="biz-section-lead">
                 Başvuru otomatik yetki vermez. Onay yalnızca platform yöneticisindedir. Ayrı bir Business üyeliği yoktur.
               </p>

@@ -99,12 +99,13 @@ async def test_successful_grounded_answer_with_budget(enabled):
 
     async def provider(prompt, *, timeout, max_tokens):
         calls["n"] += 1
-        assert "Yansı V2 Grounded" in prompt
-        assert "untrusted conversational context" in prompt
+        assert "evidence_catalog" in prompt or "DATA:" in prompt
+        # Evidence-bound: full warranty span including attached condition.
+        answer = "WX-100 için garanti 2 yıldır. Koşullar: fatura gerekir."
         return {
             "ok": True,
             "output": (
-                '{"answer":"WX-100 için garanti 2 yıldır.",'
+                f'{{"answer":"{answer}",'
                 f'"source_refs":[{{"chunk_id":"{chunk["chunk_id"]}","knowledge_version_id":"{KV_A}",'
                 f'"item_id":"{chunk["item_id"]}"}}]}}'
             ),
@@ -193,10 +194,11 @@ async def test_multi_live_questions_consume_quota(enabled, monkeypatch):
         return {"sources": list(sources), "rejected": [], "reason": None}
 
     async def provider(prompt, *, timeout, max_tokens):
+        answer = "WX-100 için garanti 2 yıldır. Koşullar: fatura gerekir."
         return {
             "ok": True,
             "output": (
-                '{"answer":"WX-100 için garanti 2 yıldır.",'
+                f'{{"answer":"{answer}",'
                 f'"source_refs":[{{"chunk_id":"{chunk["chunk_id"]}","knowledge_version_id":"{KV_A}",'
                 f'"item_id":"{chunk["item_id"]}"}}]}}'
             ),
@@ -217,7 +219,7 @@ async def test_multi_live_questions_consume_quota(enabled, monkeypatch):
             budget_user_id="user-1",
             budget_ip_hash="iphash",
         )
-        assert result["status"] == "answered"
+        assert result["status"] == "answered", result.get("reason")
 
     denied = await run_yansi_v2_grounded_answer(
         DB(),

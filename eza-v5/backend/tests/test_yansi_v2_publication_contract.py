@@ -211,4 +211,16 @@ def test_alembic_migration_links_to_current_head():
     assert drafts.down_revision == 'add_yansi_knowledge_bundles_v1'
     kind = script.get_revision('add_studio_kind_v2_prop')
     assert kind.down_revision == 'add_yansi_v2_conversation_drafts_v1'
-    assert 'add_studio_kind_v2_prop' in script.get_heads()
+    dual = script.get_revision('add_dual_mode_foundation_07i5a1')
+    assert dual.down_revision == 'add_studio_kind_v2_prop'
+    caps = script.get_revision('add_tenant_capability_foundation_07i5a2')
+    assert caps.down_revision == 'add_dual_mode_foundation_07i5a1'
+    realm = script.get_revision('add_identity_realm_foundation_07i5a4a')
+    assert realm.down_revision == 'add_tenant_capability_foundation_07i5a2'
+    integrity = script.get_revision('add_registration_integrity_07i5a4a')
+    assert integrity.down_revision == 'add_identity_realm_foundation_07i5a4a'
+    receipt = script.get_revision('add_provisioning_receipt_07i5a4d')
+    assert receipt.down_revision == 'add_registration_integrity_07i5a4a'
+    product = script.get_revision('add_product_ownership_07i5a5')
+    assert product.down_revision == 'add_provisioning_receipt_07i5a4d'
+    assert 'add_product_ownership_07i5a5' in script.get_heads()

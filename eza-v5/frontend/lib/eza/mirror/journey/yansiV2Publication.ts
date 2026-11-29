@@ -9,6 +9,11 @@
  */
 
 export const YANSI_PUBLICATION_CONTRACT_V2 = 'yansi-publication-v2' as const;
+export const YANSI_PUBLICATION_CONTRACT_V21 = 'yansi-publication-v2.1' as const;
+export const YANSI_PUBLICATION_CONTRACT_VERSIONS = [
+  YANSI_PUBLICATION_CONTRACT_V2,
+  YANSI_PUBLICATION_CONTRACT_V21,
+] as const;
 
 export const YANSI_V2_LIMITS = {
   maxBlocks: 32,
@@ -21,6 +26,10 @@ export const YANSI_V2_LIMITS = {
 
 export type YansiV2ResponsePolicy = 'open' | 'grounded';
 export type YansiV2ContentKind = 'conversation' | 'image' | 'video' | 'mixed';
+export type BusinessAnswerPolicySeal = {
+  schemaVersion: 'business-answer-policy-v1';
+  mode: 'flexible_grounded' | 'strict_grounded';
+};
 
 export type YansiV2ConversationTurn = {
   role: 'user' | 'assistant';
@@ -73,6 +82,25 @@ export type YansiV2PublicationContract = {
   publicationVersion: number;
   approvalMetadata?: YansiV2ApprovalMetadata | null;
 };
+
+export type YansiV21PublicationContract = {
+  contractVersion: typeof YANSI_PUBLICATION_CONTRACT_V21;
+  nodeId: string;
+  responsePolicy: YansiV2ResponsePolicy;
+  contentKind: YansiV2ContentKind;
+  contentManifest: YansiV2ContentManifest;
+  manifestHash: string;
+  contractHash: string;
+  knowledgeBundleVersionRef?: string | null;
+  knowledgeBundleHash?: string | null;
+  answerPolicy: BusinessAnswerPolicySeal;
+  publicationVersion: number;
+  approvalMetadata?: YansiV2ApprovalMetadata | null;
+};
+
+export type YansiPublicationContractFamily =
+  | YansiV2PublicationContract
+  | YansiV21PublicationContract;
 
 const PRIVATE_KEYS = new Set([
   'storageKey',
@@ -228,36 +256,65 @@ function kindMatches(kind: YansiV2ContentKind, blocks: YansiV2ContentBlock[]): b
 }
 
 export function isYansiV2ContractMarker(raw: unknown): boolean {
-  return isRecord(raw) && raw.contractVersion === YANSI_PUBLICATION_CONTRACT_V2;
+  return (
+    isRecord(raw) &&
+    (raw.contractVersion === YANSI_PUBLICATION_CONTRACT_V2 ||
+      raw.contractVersion === YANSI_PUBLICATION_CONTRACT_V21)
+  );
 }
 
 export function hasExplicitContractVersion(raw: unknown): boolean {
   return isRecord(raw) && Object.prototype.hasOwnProperty.call(raw, 'contractVersion');
 }
 
+function parseAnswerPolicySeal(raw: unknown): BusinessAnswerPolicySeal | null {
+  if (!isRecord(raw) || hasPrivateKey(raw)) return null;
+  if (!hasOnlyKeys(raw, ['schemaVersion', 'mode'])) return null;
+  if (raw.schemaVersion !== 'business-answer-policy-v1') return null;
+  if (raw.mode !== 'flexible_grounded' && raw.mode !== 'strict_grounded') return null;
+  return { schemaVersion: 'business-answer-policy-v1', mode: raw.mode };
+}
+
 /**
- * Fail-closed V2 parser. Returns null on malformed V2 payloads.
+ * Fail-closed V2 / V2.1 parser. Returns null on malformed payloads.
  * Does not trim/mutate version numbers or rewrite hashes.
  * Callers must not fall back to V1 when any contractVersion is present.
  */
 export function parseYansiV2PublicationContract(
   raw: unknown
-): YansiV2PublicationContract | null {
+): YansiPublicationContractFamily | null {
   if (!isRecord(raw) || hasPrivateKey(raw)) return null;
-  if (raw.contractVersion !== YANSI_PUBLICATION_CONTRACT_V2) return null;
+  const isV21 = raw.contractVersion === YANSI_PUBLICATION_CONTRACT_V21;
+  const isV2 = raw.contractVersion === YANSI_PUBLICATION_CONTRACT_V2;
+  if (!isV2 && !isV21) return null;
 
-  const allowedRoot = [
-    'contractVersion',
-    'nodeId',
-    'responsePolicy',
-    'contentKind',
-    'contentManifest',
-    'manifestHash',
-    'contractHash',
-    'knowledgeBundleVersionRef',
-    'publicationVersion',
-    'approvalMetadata',
-  ] as const;
+  const allowedRoot = isV21
+    ? ([
+        'contractVersion',
+        'nodeId',
+        'responsePolicy',
+        'contentKind',
+        'contentManifest',
+        'manifestHash',
+        'contractHash',
+        'knowledgeBundleVersionRef',
+        'knowledgeBundleHash',
+        'answerPolicy',
+        'publicationVersion',
+        'approvalMetadata',
+      ] as const)
+    : ([
+        'contractVersion',
+        'nodeId',
+        'responsePolicy',
+        'contentKind',
+        'contentManifest',
+        'manifestHash',
+        'contractHash',
+        'knowledgeBundleVersionRef',
+        'publicationVersion',
+        'approvalMetadata',
+      ] as const);
   if (!hasOnlyKeys(raw, allowedRoot)) return null;
 
   if (typeof raw.nodeId !== 'string' || !UUID.test(raw.nodeId)) return null;
@@ -318,6 +375,36 @@ export function parseYansiV2PublicationContract(
     } else {
       return null;
     }
+  }
+
+  if (isV21) {
+    const answerPolicy = parseAnswerPolicySeal(raw.answerPolicy);
+    if (!answerPolicy) return null;
+    let knowledgeBundleHash: string | null | undefined;
+    if (Object.prototype.hasOwnProperty.call(raw, 'knowledgeBundleHash')) {
+      if (raw.knowledgeBundleHash == null) {
+        knowledgeBundleHash = null;
+      } else if (typeof raw.knowledgeBundleHash === 'string' && HASH.test(raw.knowledgeBundleHash)) {
+        knowledgeBundleHash = raw.knowledgeBundleHash;
+      } else {
+        return null;
+      }
+    }
+    if (responsePolicy === 'grounded' && !knowledgeBundleHash) return null;
+    return {
+      contractVersion: YANSI_PUBLICATION_CONTRACT_V21,
+      nodeId: raw.nodeId,
+      responsePolicy,
+      contentKind,
+      contentManifest: manifest,
+      manifestHash: raw.manifestHash,
+      contractHash: raw.contractHash,
+      knowledgeBundleVersionRef: knowledgeBundleVersionRef ?? null,
+      knowledgeBundleHash: knowledgeBundleHash ?? null,
+      answerPolicy,
+      publicationVersion: raw.publicationVersion,
+      ...(approvalMetadata !== undefined ? { approvalMetadata } : {}),
+    };
   }
 
   return {

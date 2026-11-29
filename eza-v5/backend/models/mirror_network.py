@@ -169,6 +169,9 @@ class YansiPublicationVersionV2(Base):
         index=True,
     )
     approval_metadata = Column(JSON, nullable=True)
+    # Dual Mode (07I.5A.1): sealed answer policy snapshot. NULL = legacy (response_policy only).
+    # flexible_grounded / strict_grounded live in this JSON — never in response_policy.
+    answer_policy = Column(JSON, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

@@ -77,7 +77,8 @@ describe('07H.5A V2 cover → public surfaces', () => {
       description: artifact!.publicSummary,
     });
     expect(discover?.title).toBe('Keşfet: Bilgiyle Sohbetin Yeni Adresi');
-    expect(discover?.sceneImageUrl).toBe(coverPath);
+    // Local/dev absolutizes via getApiUrl; *.ezacore.ai keeps same-origin relative.
+    expect(discover?.sceneImageUrl).toBe(businessMediaUrl(coverPath));
   });
 
   it('maps real title and summary (not generic Yansı / curiosity-only)', () => {

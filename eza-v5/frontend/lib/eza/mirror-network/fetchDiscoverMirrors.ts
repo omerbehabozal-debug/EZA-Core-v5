@@ -19,6 +19,21 @@ import {
   type YansiContentNature,
   type YansiExperienceType,
 } from '@/lib/eza/mirror/journey/yansiContentIdentity';
+import { businessMediaUrl } from '@/lib/eza/mirror/journey/businessMedia';
+
+/** Public-media content paths must resolve via getApiUrl (local :8000; prod same-origin). */
+const PUBLIC_MEDIA_PATH =
+  /^\/api\/business-yansi\/public-media\/[0-9a-f-]{36}\/[0-9a-f-]{36}$/i;
+
+function resolveDiscoverSceneImageUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (PUBLIC_MEDIA_PATH.test(trimmed)) {
+    return businessMediaUrl(trimmed);
+  }
+  return trimmed;
+}
 
 export type DiscoverMirror = {
   slug: string;
@@ -108,10 +123,7 @@ export function parseDiscoverItem(raw: unknown): DiscoverMirror | null {
     slug: row.slug.trim(),
     title: row.title.trim(),
     description: typeof row.description === 'string' ? row.description : null,
-    sceneImageUrl:
-      typeof row.sceneImageUrl === 'string' && row.sceneImageUrl.trim()
-        ? row.sceneImageUrl
-        : null,
+    sceneImageUrl: resolveDiscoverSceneImageUrl(row.sceneImageUrl),
     yansiCount,
     createdAt: typeof row.createdAt === 'string' ? row.createdAt : null,
     journeyVersion: version && version >= 1 ? version : null,

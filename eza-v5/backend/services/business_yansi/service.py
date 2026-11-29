@@ -43,28 +43,41 @@ async def can_provision(db, user) -> bool:
 
     return await caps.has_capability(db, user.id, caps.BILIGN_PLATFORM_ADMIN)
 async def access(db, business_id, user_id, minimum='viewer'):
-    # no_autoflush: auth precheck must not persist unrelated pending ORM rows
-    # (e.g. dirty Draft/Knowledge titles) before the writer takes its locks.
-    with db.no_autoflush:
-        business = await db.get(BusinessProfile, uid(business_id))
-        membership = await db.get(BusinessMember, (uid(business_id), uid(user_id)))
-        # Corporate membership/admin role never confers Business membership.
-        organization = await db.get(Organization, uid(business_id))
-    if not business or not organization or organization.status != 'active' or business.status != 'active': fail('business_not_found', 404)
-    if not membership or ROLES.get(membership.role, 0) < ROLES[minimum]: fail('business_access_denied')
+    """Product-aware tenant access gate (07I.5A.5).
+
+    OrganizationUser never confers Business membership. Classified Corporate
+    tenants reject platform credentials; classified Business and legacy tenants
+    reject Corporate credentials. Returns the BusinessProfile row for callers.
+    """
+    from backend.services.business_yansi.product_authorization import authorize_product_access
+
+    ctx = await authorize_product_access(db, business_id, user_id, minimum)
+    business = await db.get(BusinessProfile, ctx.business_id)
+    if business is None:
+        fail('business_not_found', 404)
     return business
 
-async def create_business(db, admin, data):
-    org = await db.get(Organization, uid(data['organizationId']))
-    owner = await db.get(User, uid(data['ownerId']))
-    if not org or org.status != 'active' or not owner or not owner.is_active: fail('invalid_organization_or_owner', 422)
-    if await db.get(BusinessProfile, org.id): fail('business_already_exists', 409)
-    if not re.fullmatch(r'[a-z0-9]+(?:-[a-z0-9]+)*', data['slug']): fail('invalid_slug', 422)
-    if await db.scalar(select(BusinessProfile.id).where(BusinessProfile.slug == data['slug'])): fail('slug_taken', 409)
-    business = BusinessProfile(id=org.id, owner_id=owner.id, slug=data['slug'], name=data['name'], description=data.get('description',''), logo_url=data.get('logoUrl'), verified=False, official=False)
-    db.add(business); await db.flush()
-    db.add(BusinessMember(business_id=org.id, user_id=owner.id, role='owner'))
-    await db.commit(); await db.refresh(business); return business
+async def create_business(db, admin, data, *, commit: bool = True):
+    """Create BusinessProfile + owner membership.
+
+    commit=True preserves the legacy public wrapper contract.
+    commit=False flushes only for shared atomic provisioning callers.
+    """
+    from backend.services.tenant_provisioning import create_business_profile_uncommitted
+
+    business, _member = await create_business_profile_uncommitted(
+        db,
+        organization_id=data['organizationId'],
+        owner_user_id=data['ownerId'],
+        slug=data['slug'],
+        name=data['name'],
+        description=data.get('description', '') or '',
+        logo_url=data.get('logoUrl'),
+    )
+    if commit:
+        await db.commit()
+        await db.refresh(business)
+    return business
 
 async def update_business_settings(
     db,

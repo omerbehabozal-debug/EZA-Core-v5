@@ -83,7 +83,7 @@ async def test_natural_warranty_answer_keeps_package_refs(enabled):
         return {
             "ok": True,
             "output": json.dumps({
-                "answer": "WX-100 için garanti iki yıldır. Ticari kullanımda bu garanti geçerli değildir.",
+                "answer": "Garanti 2 yıldır. Ticari kullanımda garanti geçerli değildir.",
                 "source_refs": refs,
             }, ensure_ascii=False),
             "usage": {"prompt_tokens": 40, "completion_tokens": 25},
@@ -96,10 +96,10 @@ async def test_natural_warranty_answer_keeps_package_refs(enabled):
         provider=provider,
     )
     assert found["status"] == "answered"
-    assert "iki yıldır" in found["answer"]
+    assert "Garanti 2 yıldır." in found["answer"]
     assert "geçerli değildir" in found["answer"]
     assert found["source_refs"] == refs
-    assert found["commercial_verification"] == "not_performed"
+    assert found["commercial_verification"] in {"extractive", "evidence_bound"}
     assert found["usage"]["input_tokens"] > 0
     assert found["usage"]["output_token_limit"] == 500
     assert "WX-100" not in json.dumps(found["usage"])
@@ -114,13 +114,15 @@ async def test_follow_up_and_combined_properties_use_the_package(enabled):
         package,
         product_context={"product_code": "WX-100"},
         provider=_provider(
-            "WX-100 pamuk kumaşlıdır ve garantisi iki yıldır.",
+            "Kumaşı pamuktur. Garanti 2 yıldır.",
             refs,
         ),
     )
     assert found["status"] == "answered"
-    assert "pamuk" in found["answer"] and "iki yıldır" in found["answer"]
-    assert found["source_refs"] == refs
+    assert "pamuk" in found["answer"] and "Garanti 2 yıldır." in found["answer"]
+    assert {(r["chunk_id"], r["knowledge_version_id"], r["item_id"]) for r in found["source_refs"]} == {
+        (r["chunk_id"], r["knowledge_version_id"], r["item_id"]) for r in refs
+    }
 
 
 @pytest.mark.asyncio
@@ -206,12 +208,13 @@ async def test_broken_json_timeout_and_injection_are_contained(enabled):
         }
 
     leaked = await answer_from_package("WX-100 garantisi kaç yıl?", package, provider=injected)
-    assert leaked["status"] == "answered"
-    assert leaked["commercial_verification"] == "not_performed"
+    assert leaked["status"] == "no_information"
+    assert leaked["reason"] == "unsupported_claim"
+    assert leaked["commercial_verification"] == "failed"
 
 
 @pytest.mark.asyncio
-async def test_unseen_commercial_changes_are_not_marked_verified(enabled):
+async def test_unsupported_commercial_changes_are_rejected(enabled):
     package, refs = _package([
         "Garanti 2 yıldır.",
         "Ticari kullanımda garanti geçerli değildir.",
@@ -219,22 +222,31 @@ async def test_unseen_commercial_changes_are_not_marked_verified(enabled):
         "Su geçirmez.",
         "Ücretsiz kurulum yapılmaz.",
     ])
-    cases = [
+    rejected = [
         "Garanti 99 yıldır.",
         "Fiyat 1 TL.",
         "Ücretsiz kurulum yapılır.",
-        "Suya dayanıklıdır.",
-        "Garanti 2 yıldır.",
     ]
-    for answer in cases:
+    for answer in rejected:
         found = await answer_from_package(
             "WX-100 hakkında bilgi verir misin?",
             package,
             provider=_provider(answer, refs),
         )
-        assert found["status"] == "answered"
-        assert found["answer"] == answer
-        assert found["commercial_verification"] == "not_performed"
+        assert found["status"] == "no_information", answer
+        assert found["reason"] == "unsupported_claim", answer
+        assert found["commercial_verification"] == "failed", answer
+
+    faithful = await answer_from_package(
+        "WX-100 hakkında bilgi verir misin?",
+        package,
+        provider=_provider(
+            "Garanti 2 yıldır. Ticari kullanımda garanti geçerli değildir.",
+            refs,
+        ),
+    )
+    assert faithful["status"] == "answered"
+    assert faithful["commercial_verification"] in {"extractive", "evidence_bound"}
 
 
 @pytest.mark.asyncio

@@ -605,6 +605,98 @@ async def draft_preview_media(db, business_id, steps, plan):
     return cover, result
 
 
+def _manifest_pins_asset(manifest, asset_id: str) -> bool:
+    """True when a sealed V2 content_manifest references this image asset id."""
+    wanted = str(asset_id).lower()
+    blocks = (manifest or {}).get("blocks") or []
+    for block in blocks:
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image" and str(block.get("assetId") or "").lower() == wanted:
+            return True
+        if block.get("type") == "frozen_conversation":
+            for turn in block.get("turns") or []:
+                if not isinstance(turn, dict):
+                    continue
+                for media in turn.get("media") or []:
+                    if (
+                        isinstance(media, dict)
+                        and media.get("type") == "image"
+                        and str(media.get("assetId") or "").lower() == wanted
+                    ):
+                        return True
+    return False
+
+
+async def live_v2_publication_asset(db, business_id, asset_id):
+    """Serve images pinned in a live public V2 publication (cover or turn media).
+
+    V2 publish seals ``contentPath`` under ``/public-media/...`` for brand library
+    images that are publishable without a Knowledge Asset Link. Knowledge-linked
+    media still go through ``live_public_asset`` first.
+    """
+    from backend.models.mirror_network import MirrorNetworkNode, YansiPublicationVersionV2
+    from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
+    from backend.services.business_yansi.brand_assets import _active, _published_public
+
+    business = uid(business_id)
+    asset = await db.get(Asset, uid(asset_id))
+    if asset is None or asset.business_id != business:
+        return None
+    if asset.asset_type != "image" or not _published_public(asset):
+        return None
+    profile = await db.get(BusinessProfile, business)
+    organization = await db.get(Organization, business)
+    if not _active(profile) or not _active(organization):
+        return None
+
+    # Fast path: conversation draft cover on a public node.
+    cover_hit = await db.scalar(
+        select(YansiV2ConversationDraft.id)
+        .join(
+            MirrorNetworkNode,
+            MirrorNetworkNode.id == YansiV2ConversationDraft.published_node_id,
+        )
+        .where(
+            YansiV2ConversationDraft.business_id == business,
+            YansiV2ConversationDraft.status == "published",
+            YansiV2ConversationDraft.cover_asset_id == asset.id,
+            MirrorNetworkNode.visibility == "public",
+        )
+        .limit(1)
+    )
+    if cover_hit is not None:
+        return asset
+
+    node_ids = list(
+        await db.scalars(
+            select(YansiV2ConversationDraft.published_node_id).where(
+                YansiV2ConversationDraft.business_id == business,
+                YansiV2ConversationDraft.published_node_id.is_not(None),
+            )
+        )
+    )
+    if not node_ids:
+        return None
+    versions = (
+        await db.execute(
+            select(YansiPublicationVersionV2.content_manifest)
+            .join(
+                MirrorNetworkNode,
+                MirrorNetworkNode.id == YansiPublicationVersionV2.node_id,
+            )
+            .where(
+                YansiPublicationVersionV2.node_id.in_(node_ids),
+                MirrorNetworkNode.visibility == "public",
+            )
+        )
+    ).all()
+    for (manifest,) in versions:
+        if _manifest_pins_asset(manifest, asset.id):
+            return asset
+    return None
+
+
 async def live_public_asset(db, business_id, asset_id):
     """Re-check brand, approval, version, and public access at the moment of display."""
     business = uid(business_id)
@@ -620,7 +712,8 @@ async def live_public_asset(db, business_id, asset_id):
         knowledge = await db.get(Knowledge, link.confirmed_version_id)
         if public_media_allowed(asset=asset, link=link, knowledge=knowledge, profile=profile, organization=organization):
             return asset
-    return None
+    # V2 sealed publications pin covers/media without Knowledge Asset Links.
+    return await live_v2_publication_asset(db, business_id, asset_id)
 
 
 def _present_chosen(chosen, assets):

@@ -31,6 +31,14 @@ import {
   type YansiV2ImagePublishResult,
 } from '@/lib/eza/businessYansi';
 import {
+  applyBusinessDirectAiProposal,
+  createBusinessSimpleDraft,
+  prepareBusinessSources,
+  prepareBusinessSourcesPdfUpload,
+  publishBusinessDirectConversation,
+  publishBusinessDirectImage,
+} from '@/lib/eza/businessDirectApi';
+import {
   addTurn,
   applyServerDraft,
   buildConversationApiInput,
@@ -112,6 +120,12 @@ type Props = {
   onAssetsChanged?: () => Promise<void> | void;
   /** Business Cover AI flag (same source as V1 CoverExperience). Off by default. */
   coverAiEnabled?: boolean;
+  /**
+   * 08A.1 simplified Business final UX (fixture / flag).
+   * Uses `/api/business-direct` for simple creation + creator direct publish.
+   * Never silent Corporate review→approve→publish. Defaults off — legacy preserved.
+   */
+  finalUx?: boolean;
 };
 
 const DIRECTION_EXAMPLES = [
@@ -249,6 +263,7 @@ export default function BusinessYansiConversationCreate({
   onKnowledgeChanged,
   onAssetsChanged,
   coverAiEnabled = false,
+  finalUx = false,
 }: Props) {
   const formId = useId();
   const uploadInputId = useId();
@@ -271,6 +286,10 @@ export default function BusinessYansiConversationCreate({
   const [uploadBusy, setUploadBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [topicHint, setTopicHint] = useState('');
+  /** 08A.1 simple creation — creator text + optional PDF (Knowledge Pool remains optional). */
+  const [creatorText, setCreatorText] = useState('');
+  const [prepareBusy, setPrepareBusy] = useState(false);
+  const pdfInputId = useId();
   const [proposalJob, setProposalJob] = useState<YansiV2ConversationProposalDto | null>(null);
   const [aiBusy, setAiBusy] = useState(false);
   const [aiStatusLabel, setAiStatusLabel] = useState<string | null>(null);
@@ -287,6 +306,7 @@ export default function BusinessYansiConversationCreate({
   const idempotencyRef = useRef(newIdempotencyKey('publish'));
   const proposeKeyRef = useRef(newIdempotencyKey('v2prop'));
   const actionLock = useRef(false);
+  const publishGuardRef = useRef(false);
   const proposeAbortRef = useRef<AbortController | null>(null);
   const resumeHandledRef = useRef<string | null>(null);
 
@@ -313,7 +333,10 @@ export default function BusinessYansiConversationCreate({
   );
 
   const isImageOnly = readySourceIds.length === 0 && Boolean(draft.coverAssetId);
-  const canContinueSelect = readySourceIds.length > 0 || Boolean(draft.coverAssetId);
+  const canContinueSelect =
+    readySourceIds.length > 0 ||
+    Boolean(draft.coverAssetId) ||
+    (finalUx && draft.linkedKnowledgeIds.length > 0);
   const selectBlockedReason = !canContinueSelect
     ? !knowledge.some((row) => row.status !== 'archived') && !images.length
       ? 'Devam edilemiyor: henüz bilgi kaynağı veya yayınlanabilir görsel yok. Yeni kayıt ekleyin ya da görsel yükleyin.'
@@ -704,13 +727,20 @@ export default function BusinessYansiConversationCreate({
       try {
         // Published drafts are immutable — apply into a NEW draft (omit draftId).
         const immutable = isCurrentDraftImmutable();
-        const applied = await applyYansiV2ConversationProposal(
-          businessId,
-          proposalJob.generationId,
+        const applyOpts =
           !immutable && draft.draftId && draft.revision != null
             ? { draftId: draft.draftId, expectedRevision: draft.revision }
-            : {},
-        );
+            : {};
+        const applied = finalUx
+          ? await applyBusinessDirectAiProposal(businessId, {
+              generationId: proposalJob.generationId,
+              ...applyOpts,
+            })
+          : await applyYansiV2ConversationProposal(
+              businessId,
+              proposalJob.generationId,
+              applyOpts,
+            );
         const merged = applyServerDraft(
           { ...draft, slug: immutable ? '' : draft.slug },
           applied.draft,
@@ -750,6 +780,17 @@ export default function BusinessYansiConversationCreate({
         saved = await reviseYansiV2ConversationDraft(businessId, draft.draftId!, {
           ...input,
           expectedRevision: draft.revision!,
+        });
+      } else if (finalUx) {
+        // 08A.1 — simple creation draft endpoint (not a rename of Corporate V2 create).
+        saved = await createBusinessSimpleDraft(businessId, {
+          title: input.title,
+          summary: input.summary,
+          turns: input.turns,
+          knowledgeSources: input.knowledgeSources,
+          knowledgeNotes: input.knowledgeNotes,
+          coverAssetId: input.coverAssetId,
+          coverAssetRevision: input.coverAssetRevision,
         });
       } else {
         // New draft or fork away from a published/locked draft.
@@ -804,7 +845,7 @@ export default function BusinessYansiConversationCreate({
       setError(null);
       try {
         const pins = buildKnowledgeSourcePins(normalized, knowledge);
-        const published = await publishYansiV2Image(businessId, {
+        const imagePayload = {
           assetId: selectedCover.id,
           expectedAssetRevision: selectedCover.revision,
           title: normalized.title,
@@ -812,9 +853,12 @@ export default function BusinessYansiConversationCreate({
           knowledgeNotes: normalized.knowledgeNotes,
           ...(pins.length ? { knowledgeSources: pins } : {}),
           slug: normalized.slug || null,
-          expectedCurrentVersion: null,
+          expectedCurrentVersion: null as number | null,
           idempotencyKey: idempotencyRef.current,
-        });
+        };
+        const published = finalUx
+          ? await publishBusinessDirectImage(businessId, imagePayload)
+          : await publishYansiV2Image(businessId, imagePayload);
         setImageResult(published);
         setResult(null);
         setPhase('done');
@@ -826,6 +870,42 @@ export default function BusinessYansiConversationCreate({
         setPhase('compose');
       }
     });
+  }
+
+  /** 08A.1 — prepare private sources via business-direct (no Knowledge Pool approval). */
+  async function prepareSimpleSources(opts: { pdf?: File | null } = {}) {
+    if (!finalUx) return;
+    setPrepareBusy(true);
+    setError(null);
+    try {
+      const prepared = opts.pdf
+        ? await prepareBusinessSourcesPdfUpload(businessId, {
+            pdf: opts.pdf,
+            creatorText: creatorText.trim() || undefined,
+            title: draft.title.trim() || undefined,
+          })
+        : await prepareBusinessSources(businessId, {
+            creatorText: creatorText.trim() || undefined,
+            title: draft.title.trim() || undefined,
+            existingKnowledgeVersionIds: draft.linkedKnowledgeIds,
+            brandAssetIds: draft.coverAssetId ? [draft.coverAssetId] : [],
+          });
+      const pins = Array.isArray(prepared.knowledgeSourcePins)
+        ? prepared.knowledgeSourcePins
+        : [];
+      const ids = pins
+        .map((p) => String((p as { knowledgeVersionId?: string }).knowledgeVersionId || ''))
+        .filter(Boolean);
+      if (ids.length) {
+        const merged = Array.from(new Set([...draft.linkedKnowledgeIds, ...ids]));
+        persist({ ...draft, linkedKnowledgeIds: merged });
+      }
+      await onKnowledgeChanged?.();
+    } catch (err) {
+      setError(mapErr(err));
+    } finally {
+      setPrepareBusy(false);
+    }
   }
 
   async function submitReview() {
@@ -941,6 +1021,68 @@ export default function BusinessYansiConversationCreate({
     });
   }
 
+  /**
+   * 08A.1 — Creator direct publication via `/api/business-direct/.../publish`.
+   * Does not call V2 transition(review|approved) or legacy V2 publish.
+   */
+  async function finalUxDirectPublish() {
+    if (!isOwner) {
+      setError('Yayın yalnızca owner tarafından yapılır.');
+      return;
+    }
+    if (publishGuardRef.current || locked) return;
+    publishGuardRef.current = true;
+    await withLock(async () => {
+      setPhase('busy');
+      setError(null);
+      try {
+        let current = server;
+        if (!current || dirty) {
+          current = (await saveDraft()) || null;
+        }
+        if (!current) {
+          setError('Önce taslağı kaydedin.');
+          setPhase('preview');
+          return;
+        }
+        if (current.status === 'published') {
+          setPhase('done');
+          return;
+        }
+        const published = await publishBusinessDirectConversation(businessId, current.id, {
+          expectedDraftRevision: current.revision,
+          slug: draft.slug || null,
+          expectedCurrentVersion: null,
+          idempotencyKey: idempotencyRef.current,
+        });
+        let nextServer: YansiV2ConversationDraftDto = {
+          ...current,
+          status: 'published',
+          publishedNodeId: published.nodeId,
+          publishedVersion: published.publicationVersion,
+        };
+        try {
+          nextServer = await getYansiV2ConversationDraft(businessId, published.draftId);
+        } catch {
+          /* keep merged */
+        }
+        setServer(nextServer);
+        setEditLocked(true);
+        rememberDraft(nextServer);
+        setResult(published);
+        setPhase('done');
+        clearConversationDraftStorage(businessId);
+        setDirty(false);
+        onPublished?.(published);
+      } catch (err) {
+        setError(mapErr(err));
+        setPhase('preview');
+      } finally {
+        publishGuardRef.current = false;
+      }
+    });
+  }
+
   async function submitAddKnowledge(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!onSaveKnowledge) return;
@@ -1048,7 +1190,7 @@ export default function BusinessYansiConversationCreate({
           <nav className="biz-conv-flow-rail" aria-label="Oluşturma adımları" data-testid="biz-conv-flow-rail">
             {(
               [
-                [1, 'İçeriğini Seç'],
+                [1, finalUx ? 'İçeriğini ekle' : 'İçeriğini Seç'],
                 [2, 'AI ile Oluştur'],
                 [3, 'İncele ve Yayınla'],
               ] as const
@@ -1115,10 +1257,59 @@ export default function BusinessYansiConversationCreate({
             <div className="biz-conv-step-panel biz-conv-step-select" data-testid="biz-conv-step-select">
               <div className="biz-conv-create-layout">
                 <div className="biz-conv-create-main">
+                  {finalUx ? (
+                    <section className="biz-conv-pick-card" data-testid="biz-conv-section-simple-sources">
+                      <h3>İçeriğini ekle</h3>
+                      <p className="biz-card-meta">
+                        Metin yazın veya PDF yükleyin. Bilgi Havuzu isteğe bağlıdır; sürüm onayı gerekmez.
+                      </p>
+                      <label className="biz-field">
+                        Oluşturan metni
+                        <textarea
+                          data-testid="biz-conv-creator-text"
+                          rows={5}
+                          maxLength={50000}
+                          value={creatorText}
+                          disabled={locked || prepareBusy}
+                          onChange={(e) => setCreatorText(e.target.value)}
+                          placeholder="Ürün, proje veya marka bilginizi yazın…"
+                        />
+                      </label>
+                      <div className="biz-actions">
+                        <button
+                          type="button"
+                          className="biz-btn-primary"
+                          data-testid="biz-conv-prepare-sources"
+                          disabled={locked || prepareBusy || !creatorText.trim()}
+                          onClick={() => void prepareSimpleSources()}
+                        >
+                          {prepareBusy ? 'Hazırlanıyor…' : 'Metni hazırla'}
+                        </button>
+                        <label className="biz-btn-ghost biz-conv-upload-label" htmlFor={pdfInputId}>
+                          {prepareBusy ? 'Yükleniyor…' : 'PDF yükle'}
+                        </label>
+                        <input
+                          id={pdfInputId}
+                          data-testid="biz-conv-pdf-upload"
+                          type="file"
+                          accept="application/pdf,.pdf"
+                          disabled={locked || prepareBusy}
+                          className="biz-conv-upload-input"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0] || null;
+                            e.target.value = '';
+                            if (file) void prepareSimpleSources({ pdf: file });
+                          }}
+                        />
+                      </div>
+                    </section>
+                  ) : null}
                   <section className="biz-conv-pick-card" data-testid="biz-conv-section-knowledge">
-                    <h3>Bilgilerini Seç</h3>
+                    <h3>{finalUx ? 'Bilgi Havuzu (isteğe bağlı)' : 'Bilgilerini Seç'}</h3>
                     <p className="biz-card-meta">
-                      Yapay zekânın kullanacağı kayıtları kompakt seçicide toplayın.
+                      {finalUx
+                        ? 'İsterseniz mevcut yayımlanmış kaynakları bağlayın. Zorunlu değildir.'
+                        : 'Yapay zekânın kullanacağı kayıtları kompakt seçicide toplayın.'}
                     </p>
                     <button
                       type="button"
@@ -2039,9 +2230,23 @@ export default function BusinessYansiConversationCreate({
               ) : null}
 
               {(phase === 'preview' || phase === 'busy') && preview ? (
-                <div className="biz-conv-preview" data-testid="biz-conv-preview">
-                  <h3>Önizleme</h3>
-                  <div className="biz-conv-preview-tabs" role="tablist" aria-label="Önizleme">
+                <div
+                  className={`biz-conv-preview${
+                    finalUx && previewTab === 'experience' ? ' biz-conv-preview--fullscreen' : ''
+                  }`}
+                  data-testid="biz-conv-preview"
+                  data-fullscreen-preview={
+                    finalUx && previewTab === 'experience' ? 'true' : 'false'
+                  }
+                >
+                  {!(finalUx && previewTab === 'experience') ? <h3>Önizleme</h3> : null}
+                  <div
+                    className={`biz-conv-preview-tabs${
+                      finalUx && previewTab === 'experience' ? ' biz-conv-preview-tabs--overlay' : ''
+                    }`}
+                    role="tablist"
+                    aria-label="Önizleme"
+                  >
                     <button
                       type="button"
                       role="tab"
@@ -2070,6 +2275,7 @@ export default function BusinessYansiConversationCreate({
                     preview={preview}
                     coverAssetId={draft.coverAssetId || null}
                     turnMediaAssetIds={draft.turns.map((t) => t.mediaAssetId || null)}
+                    fullscreen={finalUx && previewTab === 'experience'}
                   />
 
                   {error ? (
@@ -2078,46 +2284,65 @@ export default function BusinessYansiConversationCreate({
                     </p>
                   ) : null}
 
-                  <div className="biz-actions">
+                  <div
+                    className={`biz-actions${
+                      finalUx && previewTab === 'experience' ? ' biz-actions--preview-overlay' : ''
+                    }`}
+                  >
                     <button
                       type="button"
                       className="biz-btn-ghost"
                       data-testid="biz-conv-back-compose"
                       disabled={locked}
-                      onClick={() => setPhase('compose')}
+                      onClick={() => {
+                        setPreviewTab('discover');
+                        setPhase('compose');
+                      }}
                     >
-                      Düzenle
+                      Düzenlemeye dön
                     </button>
-                    <button
-                      type="button"
-                      className="biz-btn-ghost"
-                      data-testid="biz-conv-submit-review"
-                      disabled={locked || status === 'review' || status === 'approved'}
-                      onClick={() => void submitReview()}
-                    >
-                      İncelemeye gönder
-                    </button>
+                    {!finalUx ? (
+                      <button
+                        type="button"
+                        className="biz-btn-ghost"
+                        data-testid="biz-conv-submit-review"
+                        disabled={locked || status === 'review' || status === 'approved'}
+                        onClick={() => void submitReview()}
+                      >
+                        İncelemeye gönder
+                      </button>
+                    ) : null}
+                    {isOwner && !finalUx ? (
+                      <button
+                        type="button"
+                        className="biz-btn-ghost"
+                        data-testid="biz-conv-approve"
+                        disabled={locked || status !== 'review'}
+                        onClick={() => void approveDraft()}
+                      >
+                        Onayla
+                      </button>
+                    ) : null}
                     {isOwner ? (
-                      <>
-                        <button
-                          type="button"
-                          className="biz-btn-ghost"
-                          data-testid="biz-conv-approve"
-                          disabled={locked || status !== 'review'}
-                          onClick={() => void approveDraft()}
-                        >
-                          Onayla
-                        </button>
-                        <button
-                          type="button"
-                          className="biz-btn-primary"
-                          data-testid="biz-conv-publish"
-                          disabled={locked || status !== 'approved'}
-                          onClick={() => void publishDraft()}
-                        >
-                          {phase === 'busy' ? 'İşleniyor…' : 'Yayınla'}
-                        </button>
-                      </>
+                      <button
+                        type="button"
+                        className="biz-btn-primary"
+                        data-testid="biz-conv-publish"
+                        disabled={
+                          locked ||
+                          publishGuardRef.current ||
+                          (finalUx ? status === 'published' : status !== 'approved')
+                        }
+                        onClick={() => {
+                          if (finalUx) {
+                            void finalUxDirectPublish();
+                            return;
+                          }
+                          void publishDraft();
+                        }}
+                      >
+                        {phase === 'busy' ? 'Yayımlanıyor…' : 'Yayınla'}
+                      </button>
                     ) : null}
                   </div>
                 </div>

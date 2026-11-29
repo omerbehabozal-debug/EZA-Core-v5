@@ -247,6 +247,10 @@ def _map_extra_errors(exc: BaseException) -> None:
             "bundle_not_sealed": 404,
             "bundle_not_found": 404,
             "node_not_found": 404,
+            # Publication exists but sealed sources cannot be used — not a 404 miss.
+            "bundle_usage_empty": 409,
+            "bundle_digest_mismatch": 409,
+            "live_sources_unavailable": 503,
         }.get(code, 400)
         raise HTTPException(status, detail={"code": code}) from exc
     if isinstance(exc, (ImagePublishV2Error, ConversationPublishV2Error)):
@@ -675,9 +679,13 @@ async def public_answer_v2(
     except ContinuationV2Error as exc:
         _map_extra_errors(exc)
 
-    bound = await bind_yansi_v2_history(
-        db, slug, body.publicationVersion, body.history or [],
-    )
+    try:
+        bound = await bind_yansi_v2_history(
+            db, slug, body.publicationVersion, body.history or [],
+        )
+    except ContinuationV2Error as exc:
+        _map_extra_errors(exc)
+        raise
     if bound is None:
         raise HTTPException(404, detail={"code": "publication_not_found"})
     # Fail closed if bind resolved a different version than the client pin.
@@ -720,9 +728,140 @@ async def public_answer_v2(
     return {
         "status": status,
         "assistant_answer": result.get("assistant_answer"),
-        "sources": result.get("display_sources") or result.get("sources") or [],
+        # display_sources=[] is valid — never fall back to internal sources.
+        "sources": list(result.get("display_sources") or []),
         "yansi_v2_grounded": True,
         "publicationVersion": bound.publication_version,
         "slug": bound.slug,
         "reason": public_reason,
     }
+
+
+# --- 07J: authenticated personal continuation persistence (flag-gated) ---
+
+
+class PersonalContinuationResumeBody(Body):
+    publicationVersion: int = Field(..., ge=1)
+    allowFixture: bool = False
+
+
+class PersonalContinuationAnswerBody(Body):
+    publicationVersion: int = Field(..., ge=1)
+    question: str = Field(..., min_length=1, max_length=4000)
+    clientUserMessageId: str = Field(..., min_length=1, max_length=64)
+    clientAssistantMessageId: str = Field(..., min_length=1, max_length=64)
+    clientOperationId: Optional[str] = Field(default=None, max_length=64)
+    allowFixture: bool = False
+
+
+def _map_personal_errors(exc: Exception) -> None:
+    from backend.services.yansi.personal_continuation import PersonalContinuationError
+
+    if isinstance(exc, PersonalContinuationError):
+        raise HTTPException(status_code=exc.status, detail={"code": exc.code}) from exc
+    if isinstance(exc, HTTPException):
+        raise exc
+    raise
+
+
+@router.post("/v2/public/{slug}/personal-continuation/resume")
+async def personal_continuation_resume(
+    slug: str,
+    body: PersonalContinuationResumeBody,
+    db=Depends(get_db),
+    claims=Depends(get_current_user),
+):
+    """Create or resume an owned personal continuation thread (idempotent)."""
+    from backend.services.yansi import personal_continuation as pc
+
+    try:
+        return await pc.create_or_resume_continuation_thread(
+            db,
+            claims,
+            slug=slug,
+            publication_version=body.publicationVersion,
+            allow_fixture=bool(body.allowFixture),
+        )
+    except Exception as exc:
+        _map_personal_errors(exc)
+
+
+@router.get("/v2/personal-continuation/{conversation_id}")
+async def personal_continuation_history(
+    conversation_id: str,
+    allowFixture: bool = Query(False),
+    db=Depends(get_db),
+    claims=Depends(get_current_user),
+):
+    """Paginated personal history for the owning authenticated user only."""
+    from backend.services.yansi import personal_continuation as pc
+
+    try:
+        return await pc.get_continuation_history(
+            db,
+            claims,
+            conversation_id=conversation_id,
+            allow_fixture=bool(allowFixture),
+        )
+    except Exception as exc:
+        _map_personal_errors(exc)
+
+
+@router.delete("/v2/personal-continuation/{conversation_id}")
+async def personal_continuation_delete(
+    conversation_id: str,
+    allowFixture: bool = Query(False),
+    db=Depends(get_db),
+    claims=Depends(get_current_user),
+):
+    """Soft-delete personal continuation using existing conversation semantics."""
+    from backend.services.yansi import personal_continuation as pc
+
+    try:
+        return await pc.delete_continuation_thread(
+            db,
+            claims,
+            conversation_id=conversation_id,
+            allow_fixture=bool(allowFixture),
+        )
+    except Exception as exc:
+        _map_personal_errors(exc)
+
+
+@router.post("/v2/public/{slug}/personal-continuation/answer")
+async def personal_continuation_answer(
+    slug: str,
+    body: PersonalContinuationAnswerBody,
+    request: Request,
+    db=Depends(get_db),
+    claims=Depends(get_current_user),
+    _: None = Depends(rate_limit_standalone),
+):
+    """Append a personal question, answer from sealed policy, persist both turns."""
+    from backend.services.yansi import personal_continuation as pc
+
+    raw = body.model_dump()
+    try:
+        reject_client_overrides(raw)
+    except ContinuationV2Error as exc:
+        _map_extra_errors(exc)
+
+    try:
+        return await pc.answer_and_persist_continuation(
+            db,
+            claims,
+            slug=slug,
+            publication_version=body.publicationVersion,
+            question=body.question,
+            client_user_message_id=body.clientUserMessageId,
+            client_assistant_message_id=body.clientAssistantMessageId,
+            client_operation_id=body.clientOperationId,
+            allow_fixture=bool(body.allowFixture),
+            allow_flexible_fixture=bool(body.allowFixture),
+            allow_adaptive_fixture=bool(body.allowFixture),
+            provider=_default_provider,
+            lexical_only=True,
+            enforce_live_answer_budget=True,
+        )
+    except Exception as exc:
+        _map_personal_errors(exc)

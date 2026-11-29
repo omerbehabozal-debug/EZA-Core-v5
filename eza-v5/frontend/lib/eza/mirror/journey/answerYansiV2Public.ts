@@ -10,11 +10,14 @@ export type YansiV2AnswerHistoryTurn = {
   content: string;
 };
 
-/** Statuses that may enter the live thread / next-request history. */
+/** Statuses that may enter the visible live thread. */
 export const YANSI_V2_LIVE_HISTORY_STATUSES = new Set([
   'answered',
   'no_information',
 ]);
+
+/** Statuses safe to send back as provider conversation context. */
+export const YANSI_V2_PROVIDER_HISTORY_STATUSES = new Set(['answered']);
 
 export type YansiV2AnswerOk = {
   ok: true;
@@ -26,6 +29,10 @@ export type YansiV2AnswerOk = {
   status: string;
   /** False for soft gates (quota/budget/flag_off) — do not append to live history. */
   appendToLiveHistory: boolean;
+  /** False for no_information / soft gates — omit from next provider history payload. */
+  includeInProviderHistory: boolean;
+  /** Business flexible segments when present (public-safe). */
+  segments?: Array<{ kind?: string; text?: string; attribution?: string }>;
 };
 
 export type YansiV2AnswerErr = {
@@ -91,6 +98,10 @@ export function parseYansiV2AnswerResponse(
       ? raw.status.trim()
       : 'answered';
   const appendToLiveHistory = YANSI_V2_LIVE_HISTORY_STATUSES.has(status);
+  const includeInProviderHistory = YANSI_V2_PROVIDER_HISTORY_STATUSES.has(status);
+  const segments = Array.isArray(raw.segments)
+    ? (raw.segments as Array<{ kind?: string; text?: string; attribution?: string }>)
+    : undefined;
   return {
     ok: true,
     slug,
@@ -100,6 +111,8 @@ export function parseYansiV2AnswerResponse(
     reason: typeof raw.reason === 'string' ? raw.reason : null,
     status,
     appendToLiveHistory,
+    includeInProviderHistory,
+    segments,
   };
 }
 

@@ -16,6 +16,8 @@ from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
 from backend.services.mirror_network import yansi_v2_contract as pub
 from backend.services.yansi.publication_context import (
     PublicationContextError,
+    publication_integrity_projection,
+    sealed_contract_validate_payload,
     verify_contract_integrity,
 )
 from backend.services.yansi.public_projection import (
@@ -116,29 +118,15 @@ async def load_public_v2_rows(
         raise PublicReadError("bundle_not_found")
 
     # Contract integrity — fail closed on tamper / drift.
+    # Bundle hash comes from the verified sealed relation, never from client/profile.
     try:
-        verify_contract_integrity({
-            "node_id": publication.node_id,
-            "publication_version": publication.publication_version,
-            "response_policy": publication.response_policy,
-            "content_kind": publication.content_kind,
-            "content_manifest": publication.content_manifest,
-            "manifest_hash": publication.manifest_hash,
-            "contract_hash": publication.contract_hash,
-            "knowledge_bundle_version_ref": publication.knowledge_bundle_version_ref,
-        })
-        pub.validate_contract({
-            "contractVersion": publication.contract_version,
-            "nodeId": str(publication.node_id).lower(),
-            "responsePolicy": publication.response_policy,
-            "contentKind": publication.content_kind,
-            "contentManifest": publication.content_manifest,
-            "manifestHash": publication.manifest_hash,
-            "contractHash": publication.contract_hash,
-            "knowledgeBundleVersionRef": publication.knowledge_bundle_version_ref,
-            "publicationVersion": publication.publication_version,
-            "approvalMetadata": publication.approval_metadata,
-        })
+        kb_hash = str(bundle_version.bundle_hash or "").lower() or None
+        projection = publication_integrity_projection(
+            publication,
+            knowledge_bundle_hash=kb_hash,
+        )
+        verify_contract_integrity(projection, knowledge_bundle_hash=kb_hash)
+        pub.validate_contract(sealed_contract_validate_payload(projection))
     except (PublicationContextError, pub.YansiV2ContractError) as exc:
         raise PublicReadError(getattr(exc, "code", "contract_hash_mismatch")) from exc
 
@@ -165,8 +153,13 @@ def _asset_and_business_from_manifest(manifest: dict[str, Any]) -> tuple[str, st
     return asset_id, business_id
 
 
-def _contract_dict(publication: YansiPublicationVersionV2) -> dict[str, Any]:
-    return {
+def _contract_dict(
+    publication: YansiPublicationVersionV2,
+    *,
+    knowledge_bundle_hash: str | None = None,
+) -> dict[str, Any]:
+    """Public-facing sealed contract envelope (no private locators)."""
+    payload = {
         "contractVersion": publication.contract_version,
         "nodeId": str(publication.node_id).lower(),
         "responsePolicy": publication.response_policy,
@@ -178,6 +171,12 @@ def _contract_dict(publication: YansiPublicationVersionV2) -> dict[str, Any]:
         "publicationVersion": publication.publication_version,
         "approvalMetadata": publication.approval_metadata,
     }
+    if str(publication.contract_version or "") == pub.CONTRACT_VERSION_V21:
+        if isinstance(publication.answer_policy, dict):
+            payload["answerPolicy"] = dict(publication.answer_policy)
+        if knowledge_bundle_hash is not None:
+            payload["knowledgeBundleHash"] = str(knowledge_bundle_hash).lower()
+    return payload
 
 
 def _bundle_envelope(
@@ -275,7 +274,10 @@ async def read_public_image_publication(
 
     try:
         dto = to_public_image_publication_dto(
-            contract=_contract_dict(publication),
+            contract=_contract_dict(
+                publication,
+                knowledge_bundle_hash=bundle_version.bundle_hash,
+            ),
             slug=node.slug,
             bundle_envelope=_bundle_envelope(bundle, bundle_version),
             asset_id=asset_id,
@@ -319,7 +321,10 @@ async def read_public_v2_publication(
             raise PublicReadError("contract_hash_mismatch")
 
     kind = (publication.content_kind or "").lower()
-    contract = _contract_dict(publication)
+    contract = _contract_dict(
+        publication,
+        knowledge_bundle_hash=bundle_version.bundle_hash,
+    )
     envelope = _bundle_envelope(bundle, bundle_version)
 
     try:

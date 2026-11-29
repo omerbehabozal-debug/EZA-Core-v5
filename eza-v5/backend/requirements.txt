@@ -63,6 +63,8 @@ structlog==23.2.0
 # Media Processing
 Pillow==10.1.0
 pytesseract==0.3.10
+# Business PDF text-layer extraction (no OCR) — 07I.5B.1
+pypdf==5.4.0
 # Note: ffmpeg must be installed separately on the system
 # For Windows: Download from https://ffmpeg.org/download.html
 # For Linux: sudo apt-get install ffmpeg

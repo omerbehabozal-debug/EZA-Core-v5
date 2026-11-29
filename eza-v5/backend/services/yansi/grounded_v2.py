@@ -1,12 +1,18 @@
 """Yansı V2 Grounded answer engine — publication-scoped, fail-closed.
 
 Does not alter V1 ``run_business_rag``. Open V2 publications are rejected.
-Missing / unsealed / hash-mismatched bundles fail closed. No silent fallback
-to general knowledge. Paid providers are injected by the caller (tests use
-mocks; this module never opens a network client by itself).
+Missing / unsealed / hash-mismatched bundles fail closed.
+
+Strict ``strict_grounded`` never falls back to general knowledge.
+Business ``flexible_grounded`` may add clearly attributed general-AI segments
+only when the sealed policy allows and execution is gated (flag or fixture).
+Retrieval infrastructure failures never become general-AI answers.
+Paid providers are injected by the caller (tests use mocks; this module never
+opens a network client by itself).
 """
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from backend.services.business_yansi.business_rag_orchestrator import (
@@ -17,29 +23,47 @@ from backend.services.business_yansi.business_rag_orchestrator import (
     _usage,
     resolve_product_context,
 )
-from backend.services.business_yansi.context_builder import build_business_context
+from backend.services.business_yansi.context_builder import (
+    DEFAULT_CONTEXT_TOKEN_BUDGET,
+    build_business_context,
+)
 from backend.services.business_yansi.grounded_answers import (
     MAX_EMBED_INPUT_TOKENS,
     answers_enabled,
     embed_token_count,
 )
-from backend.services.business_yansi.package_answers import NO_INFORMATION, answer_from_package
+from backend.services.business_yansi.package_answers import (
+    MAX_INPUT_TOKENS,
+    NO_INFORMATION,
+    answer_from_package,
+)
 from backend.services.business_yansi.rag import _uuid, enabled as retrieval_enabled
-from backend.services.business_yansi.retrieval import query_char_limit, sources_for_model
+from backend.services.business_yansi.retrieval import fold_turkish, query_char_limit, sources_for_model
 from backend.core.llm.providers.openai_client import EMBEDDING_MODEL
 from backend.services.yansi.bundle_retrieval import (
     creator_text_evidence,
     filter_display_sources,
+    frozen_qa_evidence,
     observation_provenance_notes,
     scoped_authorize_fn,
     scoped_search_fn,
     scoped_sibling_loader,
 )
+from backend.services.yansi.frozen_exact_match import find_exact_frozen_answer
 from backend.services.yansi.publication_context import (
     GroundedPublicationContext,
     PublicationContextError,
     resolve_grounded_publication_context,
 )
+
+# Leave headroom under package_answers.MAX_INPUT_TOKENS for system + grounded extra.
+_GROUNDED_PROMPT_RESERVE_TOKENS = 900
+_V2_CONTEXT_TOKEN_BUDGET = max(
+    400,
+    min(DEFAULT_CONTEXT_TOKEN_BUDGET, MAX_INPUT_TOKENS - _GROUNDED_PROMPT_RESERVE_TOKENS),
+)
+_MAX_PROVIDER_HISTORY_TURNS = 6
+_MAX_PROVIDER_HISTORY_CHARS = 1600
 
 GROUNDED_SYSTEM_EXTRA = (
     "This is a Yansı V2 Grounded publication. "
@@ -81,6 +105,143 @@ MESSAGES = {
     "budget_platform": "Şu anda bu sohbet yolu yoğun. Biraz sonra yeniden deneyebilirsin.",
     "budget_unavailable": "Yanıt şu anda oluşturulamadı. Biraz sonra yeniden deneyebilirsin.",
 }
+
+_OPERATIONAL_ASSISTANT_TEXTS = frozenset(
+    {
+        NO_INFORMATION,
+        MESSAGES["quota_user"],
+        MESSAGES["quota_anon"],
+        MESSAGES["quota_business"],
+        MESSAGES["budget_business"],
+        MESSAGES["budget_platform"],
+        MESSAGES["budget_unavailable"],
+        MESSAGES["flag_off"],
+        MESSAGES["retrieval_unavailable"],
+        MESSAGES["authorization_failed"],
+        MESSAGES["source_conflict"],
+        MESSAGES["query_too_long"],
+        MESSAGES["empty_query"],
+        MESSAGES["needs_clarification"],
+    }
+)
+
+
+def _question_terms(question: str) -> set[str]:
+    return {
+        term
+        for term in re.findall(r"[0-9a-zçğıöşü]{4,}", fold_turkish(question or ""))
+        if term
+    }
+
+
+def _history_turn_relevance(content: str, question_terms: set[str]) -> int:
+    if not question_terms:
+        return 0
+    folded = fold_turkish(content or "")
+    return sum(1 for term in question_terms if term in folded)
+
+
+def provider_conversation_context(history, *, question: str = "") -> list[dict[str, str]]:
+    """Bounded untrusted chat turns for the provider prompt — never evidence.
+
+    The current question is supplied separately in the prompt and is never
+    truncated here. History only consumes the remaining character budget and
+    prefers the most recent turns that overlap the current question terms.
+    Drops operational / no_information assistant copies.
+    """
+    question_terms = _question_terms(question)
+    candidates: list[tuple[int, int, dict[str, str]]] = []
+    index = 0
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = str(item.get("content") or "").strip()
+        if role not in {"user", "assistant"} or not content:
+            continue
+        if role == "assistant" and content in _OPERATIONAL_ASSISTANT_TEXTS:
+            continue
+        if role == "assistant" and content.startswith("Bu konuda markanın paylaşılmış"):
+            continue
+        if question and fold_turkish(content) == fold_turkish(question):
+            continue
+        clipped = content[:500]
+        score = _history_turn_relevance(clipped, question_terms)
+        # Recency bias: later turns sort higher when scores tie.
+        candidates.append((score, index, {"role": role, "content": clipped}))
+        index += 1
+    # Prefer relevant recent turns, then fill with remaining recent turns.
+    candidates.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    selected = []
+    used_idx = set()
+    for score, idx, turn in candidates:
+        if len(selected) >= _MAX_PROVIDER_HISTORY_TURNS:
+            break
+        if score <= 0 and selected:
+            continue
+        selected.append((idx, turn))
+        used_idx.add(idx)
+    if len(selected) < _MAX_PROVIDER_HISTORY_TURNS:
+        for score, idx, turn in sorted(candidates, key=lambda row: row[1], reverse=True):
+            if idx in used_idx:
+                continue
+            selected.append((idx, turn))
+            used_idx.add(idx)
+            if len(selected) >= _MAX_PROVIDER_HISTORY_TURNS:
+                break
+    selected.sort(key=lambda row: row[0])
+    kept = [turn for _idx, turn in selected]
+    while kept and sum(len(row["content"]) for row in kept) > _MAX_PROVIDER_HISTORY_CHARS:
+        kept.pop(0)
+    return kept
+
+
+def context_aware_search_text(question: str, history) -> str:
+    """Expand retrieval query with recent user turns; never truncate the question."""
+    q = (question or "").strip()
+    limit = query_char_limit()
+    if len(q) >= limit:
+        return q[:limit]
+    remaining = limit - len(q) - 1
+    question_terms = _question_terms(q)
+    priors: list[tuple[int, int, str]] = []
+    index = 0
+    for item in history or []:
+        if not isinstance(item, dict) or item.get("role") != "user":
+            continue
+        prior = str(item.get("content") or "").strip()
+        if not prior or fold_turkish(prior) == fold_turkish(q):
+            continue
+        score = _history_turn_relevance(prior, question_terms)
+        priors.append((score, index, prior))
+        index += 1
+    priors.sort(key=lambda row: (row[0], row[1]), reverse=True)
+    extras = []
+    used = 0
+    for score, _idx, prior in priors:
+        if len(extras) >= 2:
+            break
+        if score <= 0 and extras:
+            continue
+        piece = prior if len(prior) <= remaining - used else prior[: max(0, remaining - used)]
+        if not piece:
+            break
+        extras.append(piece)
+        used += len(piece) + 1
+    if not extras:
+        return q
+    # Chronological-ish: older prior first, then current question last (dominant).
+    return (" ".join(reversed(extras)) + " " + q).strip()
+
+
+def resolve_topic_context(question: str, history) -> dict[str, Any]:
+    """Shared topic context for retrieval and provider prompt assembly."""
+    stripped = (question if isinstance(question, str) else str(question or "")).strip()
+    return {
+        "question": stripped,
+        "search_text": context_aware_search_text(stripped, history),
+        "conversation": provider_conversation_context(history, question=stripped),
+    }
 
 
 def _result(
@@ -145,32 +306,27 @@ def resolve_context_or_fail(
 
 
 def _augment_package_with_bundle_notes(package: dict[str, Any], context: GroundedPublicationContext) -> dict[str, Any]:
-    """Attach creator evidence and observation provenance without leaking private fields."""
+    """Attach provenance metadata for server policy — not a second evidence channel.
+
+    Document sections already carry creator/frozen usage text for the model.
+    AI observations stay metadata-only (never verified brand facts, no body).
+    """
     if not isinstance(package, dict):
         return package
     enriched = dict(package)
-    creator = creator_text_evidence(context)
     observations = observation_provenance_notes(context)
-    enriched["bundle_creator_notes"] = [
-        {
-            "title": row["title"],
-            "text": row["text"] if row["viewAllowed"] else None,
-            "viewAllowed": row["viewAllowed"],
-            "provenanceType": "creator",
-            # Model may use text only when present; usage always allowed here.
-            "usageText": row["text"],
-            "contentDigest": row["contentDigest"],
-        }
-        for row in creator
-    ]
-    enriched["bundle_ai_observations"] = observations
     enriched["answer_constraints"] = {
         "no_general_knowledge": True,
         "state_insufficiency": True,
         "state_conflicts": True,
         "ai_observation_not_verified_fact": True,
         "view_allowed_citations_only": True,
+        "conversation_not_evidence": True,
+        "has_ai_observations": bool(observations),
+        "ai_observations_are_verified_facts": False,
     }
+    # Provenance only — intentionally omitted from provider DATA payload.
+    enriched["_provenance_ai_observations"] = observations
     return enriched
 
 
@@ -192,16 +348,389 @@ async def _answer_grounded_package(question, package, product_context, provider)
     answer = produced.get("answer") or ""
     # Hard policy: never claim AI observation as verified brand fact in meta.
     produced = dict(produced)
+    constraints = package.get("answer_constraints") if isinstance(package, dict) else {}
     produced["provenance"] = {
         "ai_observations_are_verified_facts": False,
-        "has_ai_observations": bool(package.get("bundle_ai_observations")),
-        "has_creator_notes": bool(package.get("bundle_creator_notes")),
+        "has_ai_observations": bool((constraints or {}).get("has_ai_observations")),
+        "commercial_verification": produced.get("commercial_verification"),
     }
     if package.get("status") == "ready" and produced.get("status") == "answered":
-        # Strip accidental private locator-like keys from answer text is not
-        # feasible reliably; display_sources gating is the citation control.
         produced["answer"] = answer
     return produced
+
+
+async def _flexible_budget_wrappers(
+    *,
+    business_id: str,
+    budget_user_id: str | None,
+    budget_ip_hash: str | None,
+):
+    from backend.services.yansi.live_answer_budget import (
+        LiveAnswerBudgetError,
+        classify_provider_settlement,
+        reserve_live_answer,
+        settle_live_answer,
+    )
+
+    async def reserve():
+        return await reserve_live_answer(
+            business_id=business_id,
+            user_id=budget_user_id,
+            ip_hash=budget_ip_hash,
+        )
+
+    async def settle(reservation, *, error, generated):
+        marker = error if error is not None else generated
+        outcome, prompt_tokens, completion_tokens = classify_provider_settlement(marker)
+        await settle_live_answer(
+            reservation,
+            outcome=outcome,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+
+    return reserve, settle, LiveAnswerBudgetError
+
+
+async def _flexible_without_package(
+    *,
+    question: str,
+    context: GroundedPublicationContext,
+    provider,
+    business_id: str,
+    budget_user_id: str | None,
+    budget_ip_hash: str | None,
+    enforce_live_answer_budget: bool,
+    embedding_calls: int,
+    embedding_tokens,
+    retrieval_mode: str,
+    publication,
+    package_status: str | None = None,
+):
+    """Flexible path when sealed retrieval yields no usable brand package."""
+    from backend.services.yansi.flexible_answers import (
+        classify_flexible_intent,
+        flexible_result,
+        generate_general_ai_segment,
+        missing_brand_segment,
+    )
+
+    intent = classify_flexible_intent(question)
+    segments = []
+    answer_calls = 0
+
+    if intent["intent"] == "brand_specific":
+        segments.append(missing_brand_segment(intent.get("topic")))
+        # Optional general context only when the question also invites it —
+        # never to conceal missing brand facts as brand-approved answers.
+        if intent.get("general_ok") and provider is not None:
+            reserve, settle, BudgetError = await _flexible_budget_wrappers(
+                business_id=business_id,
+                budget_user_id=budget_user_id,
+                budget_ip_hash=budget_ip_hash,
+            )
+            try:
+                if enforce_live_answer_budget:
+                    seg, err = await generate_general_ai_segment(
+                        question=question,
+                        provider=provider,
+                        enforce_budget=True,
+                        budget_reserve=reserve,
+                        budget_settle=settle,
+                    )
+                else:
+                    seg, err = await generate_general_ai_segment(
+                        question=question,
+                        provider=provider,
+                        enforce_budget=False,
+                        budget_reserve=reserve,
+                        budget_settle=settle,
+                    )
+                answer_calls = 1
+                if err and err.get("budget_code"):
+                    return _result(
+                        str(err["budget_code"]),
+                        reason=str(err["budget_code"]),
+                        retrieval_mode=retrieval_mode,
+                        publication=publication,
+                        usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+                    )
+                if seg:
+                    segments.append(seg)
+            except BudgetError as exc:
+                return _result(
+                    exc.code,
+                    reason=exc.code,
+                    retrieval_mode=retrieval_mode,
+                    publication=publication,
+                    usage=_usage(embedding_calls, embedding_tokens, 0, None),
+                )
+        return flexible_result(
+            status="answered",
+            segments=segments,
+            reason="unsupported_brand_fact",
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            package_status=package_status,
+            retrieval_mode=retrieval_mode,
+            provenance={
+                "ai_observations_are_verified_facts": False,
+                "flexible_grounded": True,
+                "observations": observation_provenance_notes(context),
+            },
+        )
+
+    # General knowledge question — no brand evidence required.
+    if provider is None:
+        return flexible_result(
+            status="no_information",
+            segments=[missing_brand_segment(None)],
+            reason="provider_missing",
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, 0, None),
+            package_status=package_status,
+            retrieval_mode=retrieval_mode,
+        )
+    reserve, settle, BudgetError = await _flexible_budget_wrappers(
+        business_id=business_id,
+        budget_user_id=budget_user_id,
+        budget_ip_hash=budget_ip_hash,
+    )
+    try:
+        seg, err = await generate_general_ai_segment(
+            question=question,
+            provider=provider,
+            enforce_budget=enforce_live_answer_budget,
+            budget_reserve=reserve,
+            budget_settle=settle,
+        )
+    except BudgetError as exc:
+        return _result(
+            exc.code,
+            reason=exc.code,
+            retrieval_mode=retrieval_mode,
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, 0, None),
+        )
+    answer_calls = 1
+    if err and err.get("budget_code"):
+        return _result(
+            str(err["budget_code"]),
+            reason=str(err["budget_code"]),
+            retrieval_mode=retrieval_mode,
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+        )
+    if err or seg is None:
+        return flexible_result(
+            status="no_information",
+            segments=[missing_brand_segment(None)],
+            reason=err.get("reason") if err else "provider_failed",
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            package_status=package_status,
+            retrieval_mode=retrieval_mode,
+        )
+    return flexible_result(
+        status="answered",
+        segments=[seg],
+        reason="general_ai",
+        publication=publication,
+        usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+        package_status=package_status,
+        retrieval_mode=retrieval_mode,
+        provenance={
+            "ai_observations_are_verified_facts": False,
+            "flexible_grounded": True,
+            "observations": observation_provenance_notes(context),
+        },
+    )
+
+
+async def _finalize_flexible_with_package(
+    *,
+    question: str,
+    context: GroundedPublicationContext,
+    package: dict[str, Any],
+    produced: dict[str, Any],
+    display: list[dict[str, Any]],
+    public_sources: list[dict[str, Any]],
+    refs: list[dict[str, Any]],
+    provider,
+    business_id: str,
+    budget_user_id: str | None,
+    budget_ip_hash: str | None,
+    enforce_live_answer_budget: bool,
+    embedding_calls: int,
+    embedding_tokens,
+    answer_calls: int,
+    retrieval_mode: str,
+    publication,
+    produced_usage,
+    product_context=None,
+):
+    """Assemble flexible segments after the shared evidence-bound package answer."""
+    from backend.services.yansi.flexible_answers import (
+        brand_segment_from_strict_answer,
+        classify_flexible_intent,
+        competing_products_in_package,
+        flexible_result,
+        generate_general_ai_segment,
+        lexical_brand_support_from_package,
+        missing_brand_segment,
+    )
+
+    intent = classify_flexible_intent(question)
+    segments: list[dict[str, Any]] = []
+    brand_answered = produced.get("status") == "answered" and bool(
+        (produced.get("answer") or "").strip()
+    ) and produced.get("answer") != NO_INFORMATION
+    lexical_hit = None
+
+    if brand_answered:
+        segments.append(
+            brand_segment_from_strict_answer(
+                answer_text=str(produced.get("answer") or "").strip(),
+                display_sources=display,
+            )
+        )
+    elif intent["intent"] == "brand_specific":
+        # Product-code binding may fail closed for brand FAQs without SKUs.
+        # Flexible mode may still surface an authorized package passage that
+        # lexically supports the ask — never inventing new brand text.
+        # Never use this path for pure general-knowledge questions.
+        if produced.get("reason") in {
+            "product_unresolved",
+            "product_mismatch",
+            "insufficient",
+            "no_information",
+        } or produced.get("status") == "no_information":
+            lexical_hit = lexical_brand_support_from_package(
+                question,
+                package,
+                product_context=product_context,
+            )
+        if lexical_hit:
+            brand_answered = True
+            lex_display = [{
+                "title": lexical_hit.get("title") or "",
+                "chunk_id": lexical_hit.get("chunk_id") or "",
+                "knowledge_version_id": lexical_hit.get("knowledge_version_id") or "",
+                "item_id": lexical_hit.get("item_id") or "",
+                "provenanceType": "creator",
+            }]
+            display = lex_display
+            public_sources = list(lex_display)
+            refs = [{
+                "chunk_id": lexical_hit.get("chunk_id") or "",
+                "knowledge_version_id": lexical_hit.get("knowledge_version_id") or "",
+                "item_id": lexical_hit.get("item_id") or "",
+            }]
+            segments.append(
+                brand_segment_from_strict_answer(
+                    answer_text=str(lexical_hit.get("text") or "").strip(),
+                    display_sources=lex_display,
+                )
+            )
+        else:
+            if competing_products_in_package(
+                question, package, product_context=product_context
+            ):
+                return _result(
+                    "needs_clarification",
+                    reason="product_ambiguous",
+                    retrieval_mode=retrieval_mode,
+                    publication=publication,
+                    usage=_usage(embedding_calls, embedding_tokens, answer_calls, produced_usage),
+                )
+            segments.append(missing_brand_segment(intent.get("topic")))
+
+    # Prefer a single provider execution where feasible. Mixed brand+general
+    # may require a second general-only call; brand sources stay on brand segments.
+    want_general = False
+    if intent["intent"] == "general" and not brand_answered:
+        want_general = True
+    elif intent.get("general_ok") and not brand_answered:
+        want_general = True
+    elif brand_answered and intent.get("general_ok"):
+        want_general = True
+
+    if want_general and provider is not None:
+        reserve, settle, BudgetError = await _flexible_budget_wrappers(
+            business_id=business_id,
+            budget_user_id=budget_user_id,
+            budget_ip_hash=budget_ip_hash,
+        )
+        try:
+            seg, err = await generate_general_ai_segment(
+                question=question,
+                provider=provider,
+                enforce_budget=enforce_live_answer_budget,
+                budget_reserve=reserve,
+                budget_settle=settle,
+            )
+        except BudgetError as exc:
+            return _result(
+                exc.code,
+                reason=exc.code,
+                retrieval_mode=retrieval_mode,
+                publication=publication,
+                usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            )
+        answer_calls += 1
+        if err and err.get("budget_code"):
+            return _result(
+                str(err["budget_code"]),
+                reason=str(err["budget_code"]),
+                retrieval_mode=retrieval_mode,
+                publication=publication,
+                usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            )
+        if seg:
+            segments.append(seg)
+
+    if not segments:
+        segments.append(missing_brand_segment(intent.get("topic")))
+
+    reason = "brand_supported"
+    if any(s.get("kind") == "missing_brand" for s in segments) and not brand_answered:
+        reason = "unsupported_brand_fact"
+    elif any(s.get("kind") == "general_ai" for s in segments) and brand_answered:
+        reason = "mixed"
+    elif any(s.get("kind") == "general_ai" for s in segments):
+        reason = "general_ai"
+    elif brand_answered and any(s.get("kind") == "missing_brand" for s in segments):
+        reason = "mixed"
+
+    filtered_refs = [
+        ref for ref in refs
+        if str(ref.get("knowledge_version_id") or "").lower() in context.usage_knowledge_version_ids
+        or str(ref.get("knowledge_version_id") or "").startswith("creator:")
+        or str(ref.get("knowledge_version_id") or "").startswith("frozen:")
+    ]
+    # Never attach brand source refs to general-only answers.
+    out_sources = public_sources if brand_answered else []
+    out_display = display if brand_answered else []
+
+    result = flexible_result(
+        status="answered",
+        segments=segments,
+        reason=reason,
+        publication=publication,
+        usage=_usage(embedding_calls, embedding_tokens, answer_calls, produced_usage),
+        display_sources=out_display,
+        package_status="ready",
+        retrieval_mode=retrieval_mode,
+        provenance={
+            "ai_observations_are_verified_facts": False,
+            "flexible_grounded": True,
+            "observations": observation_provenance_notes(context),
+            "commercial_verification": produced.get("commercial_verification"),
+        },
+    )
+    result["sources"] = out_sources
+    result["source_refs"] = filtered_refs if brand_answered else []
+    return result
 
 
 async def run_yansi_v2_grounded_answer(
@@ -230,12 +759,22 @@ async def run_yansi_v2_grounded_answer(
     budget_user_id: str | None = None,
     budget_ip_hash: str | None = None,
     enforce_live_answer_budget: bool = False,
+    allow_flexible_fixture: bool = False,
+    allow_adaptive_fixture: bool = False,
+    live_passage_hint: int | None = None,
 ):
-    """Answer a question strictly inside one sealed publication knowledge bundle.
+    """Answer a question inside one sealed publication knowledge bundle.
 
     Prefer passing a pre-resolved ``context`` from server loaders. When rows are
     supplied instead, they are verified here. Client expected_* hashes only
     confirm server identity.
+
+    ``allow_flexible_fixture`` exercises Business flexible_grounded locally without
+    flipping ``FLEXIBLE_LIVE_ANSWERS_ENABLED``. Corporate strict is unchanged.
+
+    ``allow_adaptive_fixture`` exercises adaptive lexical/hybrid selection without
+    flipping ``ADAPTIVE_RETRIEVAL_ENABLED``. ``live_passage_hint`` supplies chunk
+    counts from loaders/benchmarks when sealed manifests alone under-count.
     """
     if not answers_enabled() or not retrieval_enabled():
         return _result("flag_off", usage=_usage(0, None, 0, None))
@@ -266,7 +805,11 @@ async def run_yansi_v2_grounded_answer(
     except (TypeError, ValueError):
         return _result("retrieval_unavailable", reason="business_id", publication=pub_meta, usage=_usage(0, None, 0, None))
 
-    if not context.usage_knowledge_version_ids and not creator_text_evidence(context):
+    if (
+        not context.usage_knowledge_version_ids
+        and not creator_text_evidence(context)
+        and not context.frozen_qa_pairs
+    ):
         return _result("bundle_usage_empty", publication=pub_meta, usage=_usage(0, None, 0, None))
 
     question = question if isinstance(question, str) else str(question or "")
@@ -276,6 +819,70 @@ async def run_yansi_v2_grounded_answer(
     if not stripped:
         return _result("empty_query", publication=pub_meta, usage=_usage(0, None, 0, None))
 
+    topic = resolve_topic_context(stripped, history)
+    conversation = topic["conversation"]
+    exact = find_exact_frozen_answer(stripped, context.frozen_qa_pairs)
+    if exact is not None:
+        if enforce_live_answer_budget:
+            from backend.services.yansi.live_answer_budget import (
+                LiveAnswerBudgetError,
+                reserve_live_answer,
+                settle_live_answer,
+            )
+
+            try:
+                reservation = await reserve_live_answer(
+                    business_id=business_id,
+                    user_id=budget_user_id,
+                    ip_hash=budget_ip_hash,
+                    costed=False,
+                )
+            except LiveAnswerBudgetError as exc:
+                return _result(exc.code, reason=exc.code, publication=pub_meta, usage=_usage(0, None, 0, None))
+            await settle_live_answer(
+                reservation,
+                outcome="settled",
+                prompt_tokens=0,
+                completion_tokens=0,
+            )
+        return {
+            **_result(
+                "answered",
+                answer=exact["answer"],
+                sources=[],
+                display_sources=[],
+                reason="frozen_exact_match",
+                usage=_usage(0, None, 0, None),
+                package_status="exact_match",
+                retrieval_mode="frozen_exact",
+                publication=pub_meta,
+                provenance={
+                    "ai_observations_are_verified_facts": False,
+                    "frozen_exact_match": True,
+                    "stepIndex": exact["stepIndex"],
+                },
+            ),
+            "source_refs": [],
+        }
+
+    # Dual Mode: sealed flexible_grounded may replay frozen answers above.
+    # Live flexible execution requires the global flag or an authorized fixture.
+    # Do not silently rewrite Corporate strict → flexible, or flexible → strict.
+    from backend.services.yansi.dual_mode_policy import flexible_live_answers_allowed
+
+    sealed_mode = getattr(context, "answer_policy_mode", None)
+    flexible_exec = flexible_live_answers_allowed(
+        sealed_mode,
+        allow_fixture=allow_flexible_fixture,
+    )
+    if sealed_mode == "flexible_grounded" and not flexible_exec:
+        return _result(
+            "flag_off",
+            reason="flexible_live_disabled",
+            publication=pub_meta,
+            usage=_usage(0, None, 0, None),
+        )
+
     focus = resolve_product_context(stripped, product_context, history, business_id)
     if focus["kind"] == "ambiguous":
         return _result("needs_clarification", publication=pub_meta, usage=_usage(0, None, 0, None))
@@ -283,13 +890,70 @@ async def run_yansi_v2_grounded_answer(
     if not await _rollback(db):
         return _result("retrieval_unavailable", reason="rollback_failed", publication=pub_meta, usage=_usage(0, None, 0, None))
 
+    from backend.services.yansi.adaptive_retrieval import (
+        estimate_authorized_corpus,
+        plan_to_public_dict,
+        select_retrieval_strategy,
+    )
+
+    corpus_est = estimate_authorized_corpus(
+        context, live_passage_hint=live_passage_hint
+    )
+    adaptive_plan = select_retrieval_strategy(
+        corpus=corpus_est,
+        question=stripped,
+        lexical_only=lexical_only,
+        index_ready=embedder is not None,
+        allow_fixture=allow_adaptive_fixture,
+    )
+    lexical_only = adaptive_plan.use_lexical_only
+    adaptive_meta = plan_to_public_dict(adaptive_plan)
+
+    def _with_adaptive(payload: dict[str, Any]) -> dict[str, Any]:
+        out = dict(payload)
+        out["adaptiveRetrieval"] = adaptive_meta
+        return out
+
     code = focus.get("product_code")
-    search_text = f"{code} {stripped}".strip() if code and code not in stripped else stripped
-    mode = "bundle_lexical" if lexical_only else "bundle_hybrid"
+    base_search = topic["search_text"]
+    search_text = f"{code} {base_search}".strip() if code and code not in base_search else base_search
+    mode = adaptive_plan.retrieval_mode
     embedding_calls = 0
     embedding_tokens = None
     vector = None
     model = None
+    # Shared lease for embed→answer; never release-before-embed as "coverage".
+    held_live_answer_reservation = None
+
+    async def _settle_held(
+        *,
+        outcome: str = "release",
+        prompt_tokens=None,
+        completion_tokens=None,
+    ) -> None:
+        nonlocal held_live_answer_reservation
+        if held_live_answer_reservation is None:
+            return
+        from backend.services.yansi.live_answer_budget import settle_live_answer
+
+        reservation = held_live_answer_reservation
+        held_live_answer_reservation = None
+        await settle_live_answer(
+            reservation,
+            outcome=outcome,  # type: ignore[arg-type]
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+        )
+
+    async def _finish(payload: dict[str, Any]) -> dict[str, Any]:
+        """Attach adaptive meta and settle any unconsumed embed/answer lease."""
+        out = _with_adaptive(payload)
+        await _settle_held(
+            outcome="settled" if embedding_calls else "release",
+            prompt_tokens=embedding_tokens if isinstance(embedding_tokens, int) else None,
+            completion_tokens=0,
+        )
+        return out
 
     if not lexical_only and context.usage_knowledge_version_ids:
         counted = embed_token_count(search_text)
@@ -311,9 +975,32 @@ async def run_yansi_v2_grounded_answer(
                 publication=pub_meta,
                 usage=_usage(0, None, 0, None),
             )
+        # 08A §13 — hold costed reservation across embed until final settlement.
+        if enforce_live_answer_budget:
+            from backend.services.yansi.live_answer_budget import (
+                LiveAnswerBudgetError,
+                reserve_live_answer,
+            )
+
+            try:
+                held_live_answer_reservation = await reserve_live_answer(
+                    business_id=business_id,
+                    user_id=budget_user_id,
+                    ip_hash=budget_ip_hash,
+                    costed=True,
+                )
+            except LiveAnswerBudgetError as exc:
+                return _result(
+                    exc.code,
+                    reason=exc.code,
+                    retrieval_mode=mode,
+                    publication=pub_meta,
+                    usage=_usage(0, None, 0, None),
+                )
         try:
             embedded = await embedder(search_text, timeout=12)
         except Exception:
+            await _settle_held(outcome="uncertain")
             return _result(
                 "retrieval_unavailable",
                 reason="embedding_failed",
@@ -325,6 +1012,7 @@ async def run_yansi_v2_grounded_answer(
         vector, error = _accept_embedding(embedded)
         embedding_tokens = _embedding_tokens(embedded)
         if error:
+            await _settle_held(outcome="uncertain")
             return _result(
                 "retrieval_unavailable",
                 reason=error,
@@ -348,42 +1036,42 @@ async def run_yansi_v2_grounded_answer(
             )
         except Exception:
             await _rollback(db)
-            return _result(
+            return await _finish(_result(
                 "retrieval_unavailable",
                 reason="search_failed",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         if not await _rollback(db):
-            return _result(
+            return await _finish(_result(
                 "retrieval_unavailable",
                 reason="rollback_failed",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         if not isinstance(found, dict):
-            return _result(
+            return await _finish(_result(
                 "retrieval_unavailable",
                 reason="search_failed",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         reason = found.get("reason")
         if reason == "query_too_long":
-            return _result("query_too_long", retrieval_mode=mode, publication=pub_meta, usage=_usage(embedding_calls, embedding_tokens, 0, None))
+            return await _finish(_result("query_too_long", retrieval_mode=mode, publication=pub_meta, usage=_usage(embedding_calls, embedding_tokens, 0, None)))
         if reason == "empty_query":
-            return _result("empty_query", retrieval_mode=mode, publication=pub_meta, usage=_usage(embedding_calls, embedding_tokens, 0, None))
+            return await _finish(_result("empty_query", retrieval_mode=mode, publication=pub_meta, usage=_usage(embedding_calls, embedding_tokens, 0, None)))
         if reason not in {None, "no_match", "low_relevance"}:
-            return _result(
+            return await _finish(_result(
                 "retrieval_unavailable",
                 reason="search_failed",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         rows = [
             row for row in list(found.get("results") or [])
             if str(row.get("business_id") or "").lower() == business_id.lower()
@@ -391,6 +1079,14 @@ async def run_yansi_v2_grounded_answer(
         ]
         if focus.get("item_id") and code and code not in stripped:
             rows = [row for row in rows if str(row.get("item_id") or "") == focus["item_id"]]
+        # Bounded hybrid/lexical candidate cap from adaptive plan (never widens auth).
+        if adaptive_plan.candidate_limit is not None and len(rows) > adaptive_plan.candidate_limit:
+            rows = rows[: int(adaptive_plan.candidate_limit)]
+            adaptive_meta = {
+                **adaptive_meta,
+                "candidatesTruncated": True,
+                "candidateCount": len(rows),
+            }
 
     granted = []
     if rows:
@@ -398,36 +1094,36 @@ async def run_yansi_v2_grounded_answer(
             authorization = await authorize(db, business_id, rows)
         except Exception:
             await _rollback(db)
-            return _result(
+            return await _finish(_result(
                 "authorization_failed",
                 reason="authorization_error",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         if not await _rollback(db):
-            return _result(
+            return await _finish(_result(
                 "retrieval_unavailable",
                 reason="rollback_failed",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         if not isinstance(authorization, dict) or authorization.get("reason") not in {None}:
-            return _result(
+            return await _finish(_result(
                 "authorization_failed",
                 reason="authorization_error",
                 retrieval_mode=mode,
                 publication=pub_meta,
                 usage=_usage(embedding_calls, embedding_tokens, 0, None),
-            )
+            ))
         granted = [
             source for source in sources_for_model(authorization)
             if str(source.get("business_id") or "").lower() == business_id.lower()
             and str(source.get("knowledge_version_id") or "").lower() in context.usage_knowledge_version_ids
         ]
 
-    # Creator-text-only bundles: synthesize authorized rows for context builder.
+    # Creator-text + sealed frozen Q/A: synthesize authorized rows for context builder.
     creator_rows = []
     for note in creator_text_evidence(context):
         synthetic_id = f"creator:{context.bundle_version_id}:{note['index']}"
@@ -441,10 +1137,37 @@ async def run_yansi_v2_grounded_answer(
             "text": note["text"],
             "provenanceType": "creator",
         })
+    frozen_rows = []
+    for note in frozen_qa_evidence(context):
+        synthetic_id = f"frozen:{context.bundle_version_id}:{note['stepIndex']}"
+        frozen_rows.append({
+            "business_id": business_id,
+            "item_id": synthetic_id,
+            "knowledge_version_id": synthetic_id,
+            "chunk_id": synthetic_id,
+            "chunk_index": 0,
+            "title": note["title"],
+            "text": note["text"],
+            "provenanceType": "frozen_qa",
+        })
 
-    package_sources = list(granted) + creator_rows
+    package_sources = list(granted) + creator_rows + frozen_rows
     if not package_sources:
-        return _result(
+        if flexible_exec:
+            return await _finish(await _flexible_without_package(
+                question=stripped,
+                context=context,
+                provider=provider,
+                business_id=business_id,
+                budget_user_id=budget_user_id,
+                budget_ip_hash=budget_ip_hash,
+                enforce_live_answer_budget=enforce_live_answer_budget,
+                embedding_calls=embedding_calls,
+                embedding_tokens=embedding_tokens,
+                retrieval_mode=mode,
+                publication=pub_meta,
+            ))
+        return await _finish(_result(
             "no_information",
             reason="no_information",
             retrieval_mode=mode,
@@ -454,7 +1177,7 @@ async def run_yansi_v2_grounded_answer(
                 "observations": observation_provenance_notes(context),
             },
             usage=_usage(embedding_calls, embedding_tokens, 0, None),
-        )
+        ))
 
     focus_ctx = None
     if focus.get("product_code") or focus.get("item_id"):
@@ -467,7 +1190,8 @@ async def run_yansi_v2_grounded_answer(
         real = []
         synthetic = []
         for source in sources or []:
-            if str(source.get("chunk_id") or "").startswith("creator:"):
+            chunk_id = str(source.get("chunk_id") or "")
+            if chunk_id.startswith("creator:") or chunk_id.startswith("frozen:"):
                 synthetic.append(source)
             else:
                 real.append(source)
@@ -483,11 +1207,16 @@ async def run_yansi_v2_grounded_answer(
         }
 
     async def sibling_no_creator(business_id_inner, version_ids):
-        real_ids = [vid for vid in version_ids or [] if not str(vid).startswith("creator:")]
+        real_ids = [
+            vid
+            for vid in version_ids or []
+            if not str(vid).startswith("creator:") and not str(vid).startswith("frozen:")
+        ]
         if not real_ids:
             return []
         return await siblings(business_id_inner, real_ids)
 
+    package_budget = token_budget if token_budget is not None else _V2_CONTEXT_TOKEN_BUDGET
     package = await build_business_context(
         stripped,
         business_id=business_id,
@@ -496,33 +1225,64 @@ async def run_yansi_v2_grounded_answer(
         sibling_loader=sibling_no_creator,
         authorize_fn=authorize_with_creator,
         db=None,
-        **({"token_budget": token_budget} if token_budget is not None else {}),
+        token_budget=package_budget,
+        strict_commercial_relevance=False,
     )
 
     if package.get("status") == "source_conflict" or package.get("reason") == "source_conflict":
-        return _result(
+        return await _finish(_result(
             "source_conflict",
             retrieval_mode=mode,
             publication=pub_meta,
             package_status=package.get("status"),
             usage=_usage(embedding_calls, embedding_tokens, 0, None),
-        )
+        ))
+
+    # Sibling source-read failures must not degrade to an empty/partial package
+    # answer. Public contract stays retrieval_unavailable (no internal codes).
+    if package.get("reason") == "sibling_unavailable":
+        return await _finish(_result(
+            "retrieval_unavailable",
+            reason="retrieval_unavailable",
+            package_status=package.get("status"),
+            retrieval_mode=mode,
+            publication=pub_meta,
+            usage=_usage(embedding_calls, embedding_tokens, 0, None),
+        ))
 
     if package.get("status") != "ready":
-        return _result(
+        if flexible_exec:
+            return await _finish(await _flexible_without_package(
+                question=stripped,
+                context=context,
+                provider=provider,
+                business_id=business_id,
+                budget_user_id=budget_user_id,
+                budget_ip_hash=budget_ip_hash,
+                enforce_live_answer_budget=enforce_live_answer_budget,
+                embedding_calls=embedding_calls,
+                embedding_tokens=embedding_tokens,
+                retrieval_mode=mode,
+                publication=pub_meta,
+                package_status=package.get("status"),
+            ))
+        return await _finish(_result(
             "no_information",
             reason=package.get("reason") or package.get("status"),
             package_status=package.get("status"),
             retrieval_mode=mode,
             publication=pub_meta,
             usage=_usage(embedding_calls, embedding_tokens, 0, None),
-        )
+        ))
 
     package = _augment_package_with_bundle_notes(package, context)
+    package = dict(package)
+    package["conversation_context"] = conversation
     calls = {"answer": 0}
     budget_deny: dict[str, str | None] = {"code": None}
 
     async def _once(prompt, *, timeout, max_tokens):
+        nonlocal held_live_answer_reservation
         calls["answer"] += 1
         # Inject grounded policy into the prompt the provider sees.
         # Token accounting must include this prefix — package_answers only counted
@@ -545,15 +1305,20 @@ async def run_yansi_v2_grounded_answer(
             settle_live_answer,
         )
 
-        try:
-            reservation = await reserve_live_answer(
-                business_id=business_id,
-                user_id=budget_user_id,
-                ip_hash=budget_ip_hash,
-            )
-        except LiveAnswerBudgetError as exc:
-            budget_deny["code"] = exc.code
-            return {"ok": False, "error": "live_answer_budget", "budget_code": exc.code}
+        # Reuse held embed reservation when present (combined accounting).
+        reservation = held_live_answer_reservation
+        if reservation is not None:
+            held_live_answer_reservation = None
+        else:
+            try:
+                reservation = await reserve_live_answer(
+                    business_id=business_id,
+                    user_id=budget_user_id,
+                    ip_hash=budget_ip_hash,
+                )
+            except LiveAnswerBudgetError as exc:
+                budget_deny["code"] = exc.code
+                return {"ok": False, "error": "live_answer_budget", "budget_code": exc.code}
 
         generated = None
         error: BaseException | None = None
@@ -581,17 +1346,17 @@ async def run_yansi_v2_grounded_answer(
     )
 
     if budget_deny.get("code"):
-        return _result(
+        return await _finish(_result(
             str(budget_deny["code"]),
             reason=str(budget_deny["code"]),
             retrieval_mode=mode,
             publication=pub_meta,
             usage=_usage(embedding_calls, embedding_tokens, calls["answer"], None),
-        )
+        ))
 
     refs = produced.get("source_refs") or []
     public_sources = _public_sources(package, refs)
-    # Drop synthetic creator citations that are not viewAllowed from display.
+    # Public citations: viewAllowed creator / frozen / knowledge only.
     display = []
     for source in public_sources:
         version_id = str(source.get("knowledge_version_id") or "")
@@ -606,11 +1371,44 @@ async def run_yansi_v2_grounded_answer(
                     "provenanceType": "creator",
                 })
             continue
+        if version_id.startswith("frozen:"):
+            display.append({
+                "title": source.get("title") or "",
+                "chunk_id": source.get("chunk_id") or "",
+                "knowledge_version_id": version_id,
+                "item_id": source.get("item_id") or "",
+                "provenanceType": "frozen_qa",
+            })
+            continue
         if version_id.lower() in context.view_knowledge_version_ids:
             display.append(source)
 
+    if flexible_exec:
+        flex_out = await _finalize_flexible_with_package(
+            question=stripped,
+            context=context,
+            package=package,
+            produced=produced,
+            display=display,
+            public_sources=public_sources,
+            refs=refs,
+            provider=provider,
+            business_id=business_id,
+            budget_user_id=budget_user_id,
+            budget_ip_hash=budget_ip_hash,
+            enforce_live_answer_budget=enforce_live_answer_budget,
+            embedding_calls=embedding_calls,
+            embedding_tokens=embedding_tokens,
+            answer_calls=calls["answer"],
+            retrieval_mode=mode,
+            publication=pub_meta,
+            produced_usage=produced.get("usage"),
+            product_context=focus_ctx or product_context,
+        )
+        return await _finish(flex_out)
+
     status = produced["status"] if produced.get("status") in {"answered", "no_information", "flag_off"} else "no_information"
-    return {
+    return await _finish({
         **_result(
             status,
             answer=produced.get("answer"),
@@ -630,8 +1428,9 @@ async def run_yansi_v2_grounded_answer(
             ref for ref in refs
             if str(ref.get("knowledge_version_id") or "").lower() in context.usage_knowledge_version_ids
             or str(ref.get("knowledge_version_id") or "").startswith("creator:")
+            or str(ref.get("knowledge_version_id") or "").startswith("frozen:")
         ],
-    }
+    })
 
 
 def refuse_open_publication_grounded_path(response_policy: str) -> dict[str, Any]:

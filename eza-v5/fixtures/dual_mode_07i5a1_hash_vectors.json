@@ -1,0 +1,74 @@
+{
+  "meta": {
+    "stage": "07I.5A.1",
+    "hashAuthority": "backend compute_contract_hash / compute_contract_hash_v21",
+    "v2SealFields": [
+      "nodeId",
+      "publicationVersion",
+      "responsePolicy",
+      "contentKind",
+      "manifestHash",
+      "knowledgeBundleVersionRef"
+    ],
+    "v21SealFields": [
+      "contractVersion",
+      "nodeId",
+      "publicationVersion",
+      "responsePolicy",
+      "contentKind",
+      "manifestHash",
+      "knowledgeBundleVersionRef",
+      "knowledgeBundleHash",
+      "answerPolicy"
+    ]
+  },
+  "nodeId": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+  "manifestHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "knowledgeBundleHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "legacyOpenV2": {
+    "responsePolicy": "open",
+    "contentKind": "image",
+    "publicationVersion": 1,
+    "knowledgeBundleVersionRef": null,
+    "contractHash": "0550bed7a3f98daf59309835ac8244c97213a0cb558b253555d077ee23ddb71f"
+  },
+  "v21StrictGrounded": {
+    "responsePolicy": "grounded",
+    "contentKind": "image",
+    "publicationVersion": 1,
+    "knowledgeBundleVersionRef": "kb-ref-1",
+    "answerPolicy": {
+      "schemaVersion": "business-answer-policy-v1",
+      "mode": "strict_grounded"
+    },
+    "contractHash": "9216162fa944f941bf265972e45d6ac9be9df3b00c8febdeda33f1f2a1bea8ca"
+  },
+  "v21FlexibleGrounded": {
+    "responsePolicy": "grounded",
+    "contentKind": "image",
+    "publicationVersion": 1,
+    "knowledgeBundleVersionRef": "kb-ref-1",
+    "answerPolicy": {
+      "schemaVersion": "business-answer-policy-v1",
+      "mode": "flexible_grounded"
+    },
+    "contractHash": "edd30e44a60b8fcacc3e2558a86012562f3671ac4a0f1f8689065e2ae5238d3e"
+  },
+  "legacyDraftDigest": {
+    "title": "T",
+    "summary": "S",
+    "turns": [
+      {
+        "stepIndex": 1,
+        "question": "Q",
+        "answer": "A",
+        "media": []
+      }
+    ],
+    "knowledgeSourcePins": [],
+    "knowledgeNotes": [],
+    "coverAssetId": null,
+    "coverAssetRevision": null,
+    "contentDigest": "fa363efcd20932d1ec6beacc5e01231ccccf1bc0e6e40249e397b5086b930584"
+  }
+}

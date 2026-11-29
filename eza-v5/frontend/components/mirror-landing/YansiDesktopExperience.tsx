@@ -20,6 +20,12 @@ import {
   answerYansiV2Public,
   type YansiV2AnswerHistoryTurn,
 } from '@/lib/eza/mirror/journey/answerYansiV2Public';
+import {
+  answerPersonalContinuation,
+  resumePersonalContinuation,
+} from '@/lib/eza/mirror/journey/personalContinuationApi';
+import { useAuth } from '@/context/AuthContext';
+import FlexibleAnswerAttribution from '@/components/saina/FlexibleAnswerAttribution';
 
 export type DesktopYansiReplayIdentity = {
   businessLabel?: string;
@@ -39,7 +45,15 @@ export type YansiV2DesktopContinuation = {
   seedHistory: YansiV2AnswerHistoryTurn[];
 };
 
-type LivePair = { id: string; question: string; answer: string };
+type LivePair = {
+  id: string;
+  question: string;
+  answer: string;
+  /** When false, pair stays visible but is omitted from next /answer history. */
+  includeInProviderHistory: boolean;
+  /** Business flexible segment kind for restrained attribution. */
+  attributionKind?: string | null;
+};
 
 /** Presentation and personal-chat handoff only. Frozen replay remains parent-owned. */
 export default function YansiDesktopExperience({ slug, identity, messages, replayAction, scrollRef, replaySelection, sceneImageUrl, preserveBrandFrame = false, mobile = false, allowPersonalContinue = true, v2Continuation = null }: {
@@ -61,11 +75,13 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
   replaySelection: PublicReplaySelection;
 }) {
   const router = useRouter();
+  const { isAuthenticated, isAuthReady } = useAuth();
   const reading = useYansiExperienceSession()?.reading ?? DEFAULT_YANSI_READING;
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [livePairs, setLivePairs] = useState<LivePair[]>([]);
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const [persistenceEnabled, setPersistenceEnabled] = useState(false);
   const startingRef = useRef(false);
   const mountedRef = useRef(true);
   const livePairsRef = useRef<LivePair[]>([]);
@@ -84,8 +100,42 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
     setError(null);
     setLivePairs([]);
     setPendingQuestion(null);
+    setPersistenceEnabled(false);
     return () => { mountedRef.current = false; requestGenerationRef.current++; };
   }, [sourceKey]);
+
+  // 07J — hydrate server-owned personal history when authenticated + persistence on.
+  // History load must not trigger AI generation or consume answer allowance.
+  useEffect(() => {
+    if (!isV2 || !v2Continuation || !isAuthReady || !isAuthenticated) return;
+    const generation = requestGenerationRef.current;
+    let cancelled = false;
+    (async () => {
+      const resumed = await resumePersonalContinuation({
+        slug,
+        publicationVersion: v2Continuation.publicationVersion,
+      });
+      if (cancelled || !mountedRef.current || requestGenerationRef.current !== generation) {
+        return;
+      }
+      if (resumed.ok) {
+        setPersistenceEnabled(true);
+        setLivePairs(
+          resumed.pairs.map((p) => ({
+            id: p.id,
+            question: p.question,
+            answer: p.answer,
+            includeInProviderHistory: p.includeInProviderHistory,
+          }))
+        );
+      } else if (resumed.disabled) {
+        setPersistenceEnabled(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isV2, v2Continuation, isAuthReady, isAuthenticated, slug, sourceKey]);
 
   const continuePersonally = async (message: string) => {
     if (startingRef.current) return;
@@ -130,19 +180,55 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
       sourceRef.current === sourceKey &&
       requestGenerationRef.current === generation;
     try {
-      const history: YansiV2AnswerHistoryTurn[] = [
-        ...v2Continuation.seedHistory,
-        ...livePairsRef.current.flatMap((pair) => [
-          { role: 'user' as const, content: pair.question },
-          { role: 'assistant' as const, content: pair.answer },
-        ]),
-      ];
-      const result = await answerYansiV2Public({
-        slug,
-        publicationVersion: v2Continuation.publicationVersion,
-        question: trimmed,
-        history,
-      });
+      let result:
+        | Awaited<ReturnType<typeof answerYansiV2Public>>
+        | null = null;
+
+      // Authenticated + persistence path: server-owned history (no client assistant trust).
+      if (isAuthenticated && (persistenceEnabled || isAuthReady)) {
+        const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        const persisted = await answerPersonalContinuation({
+          slug,
+          publicationVersion: v2Continuation.publicationVersion,
+          question: trimmed,
+          clientUserMessageId: `u-${nonce}`,
+          clientAssistantMessageId: `a-${nonce}`,
+        });
+        if (!isCurrent()) return;
+        if ('disabled' in persisted && persisted.disabled) {
+          setPersistenceEnabled(false);
+        } else if (
+          persisted.ok === false &&
+          !('disabled' in persisted && persisted.disabled) &&
+          'message' in persisted
+        ) {
+          setError(persisted.message);
+          return;
+        } else if (persisted.ok) {
+          setPersistenceEnabled(true);
+          result = persisted;
+        }
+      }
+
+      if (!result) {
+        // Anonymous / flag-off: existing ephemeral public answer (no permanent anon store).
+        const history: YansiV2AnswerHistoryTurn[] = [
+          ...v2Continuation.seedHistory,
+          ...livePairsRef.current
+            .filter((pair) => pair.includeInProviderHistory)
+            .flatMap((pair) => [
+              { role: 'user' as const, content: pair.question },
+              { role: 'assistant' as const, content: pair.answer },
+            ]),
+        ];
+        result = await answerYansiV2Public({
+          slug,
+          publicationVersion: v2Continuation.publicationVersion,
+          question: trimmed,
+          history,
+        });
+      }
+
       if (!isCurrent()) return;
       if (!result.ok) {
         setError(result.message);
@@ -157,9 +243,23 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
       cancelYansiSpeech();
       trackSeedStart(slug);
       const id = `v2-live:${slug}:pv${result.publicationVersion}:${livePairsRef.current.length + 1}`;
+      const attributionKind =
+        'segments' in result && Array.isArray((result as { segments?: unknown }).segments)
+          ? (() => {
+              const segs = (result as { segments?: Array<{ kind?: string }> }).segments || [];
+              const first = segs.find((s) => s && typeof s.kind === 'string');
+              return first?.kind || null;
+            })()
+          : null;
       setLivePairs((prev) => [
         ...prev,
-        { id, question: trimmed, answer: result.assistantAnswer },
+        {
+          id,
+          question: trimmed,
+          answer: result.assistantAnswer,
+          includeInProviderHistory: result.includeInProviderHistory,
+          attributionKind,
+        },
       ]);
       setPendingQuestion(null);
     } catch {
@@ -172,7 +272,7 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
         setStarting(false);
       }
     }
-  }, [slug, sourceKey, v2Continuation]);
+  }, [slug, sourceKey, v2Continuation, isAuthenticated, isAuthReady, persistenceEnabled]);
 
   const handleSend = (message: string) => {
     if (isV2) {
@@ -230,12 +330,22 @@ export default function YansiDesktopExperience({ slug, identity, messages, repla
                 autoScroll={false}
                 isLoading={starting && !!pendingQuestion}
                 ezaVisibilityEnabled={false}
-                renderMessageBody={(message) => (
-                  <SainaMessageBody
-                    message={message.text}
-                    role={message.isUser ? 'user' : 'ai'}
-                  />
-                )}
+                renderMessageBody={(message) => {
+                  const pair = !message.isUser
+                    ? livePairs.find((p) => message.id.startsWith(`${p.id}:`))
+                    : undefined;
+                  return (
+                    <>
+                      <SainaMessageBody
+                        message={message.text}
+                        role={message.isUser ? 'user' : 'ai'}
+                      />
+                      {!message.isUser && pair?.attributionKind ? (
+                        <FlexibleAnswerAttribution kind={pair.attributionKind} />
+                      ) : null}
+                    </>
+                  );
+                }}
               />
             </div>
           ) : null}

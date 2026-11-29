@@ -359,8 +359,14 @@ async def register(
                 detail="Email does not match invitation"
             )
         
-        # Check if user already exists
-        result = await db.execute(select(User).options(production_users_safe_load()).where(User.email == normalized_email))
+        # Check if user already exists (platform realm only — invitations are platform org flow)
+        from backend.auth.identity_realm import REALM_PLATFORM
+        from backend.services.production_auth import verify_password
+        result = await db.execute(
+            select(User)
+            .options(production_users_safe_load())
+            .where(User.email == normalized_email, User.identity_realm == REALM_PLATFORM)
+        )
         existing_user = result.scalar_one_or_none()
         
         if existing_user:
@@ -380,25 +386,37 @@ async def register(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail="User is already a member of this organization"
                 )
-            
-            # Update password
-            from backend.services.production_auth import hash_password
-            existing_user.password_hash = hash_password(request.password)
-            await db.commit()
-            await db.refresh(existing_user)
+
+            # 07I.5A.4-A: invitation must not overwrite credentials without proving ownership.
+            if not existing_user.password_hash or not verify_password(
+                request.password, existing_user.password_hash
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail={"code": "existing_account_authentication_required"},
+                )
+            # Do not rewrite password_hash — ownership proven; accept membership only.
             user = existing_user
         else:
-            # Create new user with role from invitation
+            # Create new user with role from invitation (flush only — same txn as accept)
             user = await create_user(
                 db=db,
                 email=request.email,
                 password=request.password,
                 role="user",  # Default role, actual role comes from OrganizationUser
                 public_display_name=_optional_explicit_public_name(request.full_name),
+                commit=False,
             )
         
-        # Accept invitation and create OrganizationUser
-        org_user = await accept_invitation(db, invitation, str(user.id))
+        # Accept invitation and create OrganizationUser (single commit below)
+        try:
+            org_user = await accept_invitation(
+                db, invitation, str(user.id), commit=False
+            )
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
         
         logger.info(f"[Register] Step 2: User registered via invitation. User ID: {user.id}, Org: {invitation.organization_id}, Role: {org_user.role}")
         

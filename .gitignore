@@ -49,6 +49,8 @@ logs/
 # Generated test/QA artifacts (do not commit)
 **/test_reports/
 **/test_output/
+**/local-qa/
+**/local-qa-screenshots/
 **/coverage/
 !eza-v5/frontend/lib/eza/mirror/coverage/
 !eza-v5/frontend/lib/eza/mirror/coverage/**
@@ -89,3 +91,9 @@ TEST_*.md
 CHECK_*.md
 BACKEND_*.md
 DEPLOYMENT_*.md
+
+# Local brand asset store / probes (not production artifacts)
+eza-v5/backend/data/brand_assets/
+eza-v5/backend/tmp_*.py
+eza-v5/frontend/tmp/
+

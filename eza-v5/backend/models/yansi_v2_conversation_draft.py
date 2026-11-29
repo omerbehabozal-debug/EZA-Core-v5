@@ -65,6 +65,9 @@ class YansiV2ConversationDraft(Base):
     cover_asset_id = Column(UUID(as_uuid=True), ForeignKey("business_brand_assets.id"), nullable=True)
     cover_asset_revision = Column(Integer, nullable=True)
     content_digest = Column(String(64), nullable=False)
+    # Dual Mode (07I.5A.1): nullable snapshots — old rows stay NULL; digests unchanged.
+    effective_policy_snapshot = Column(JSON, nullable=True)
+    digest_contract_version = Column(String(64), nullable=True)
     status = Column(String(16), nullable=False, default="draft")
     revision = Column(Integer, nullable=False, default=1)
     created_by = Column(UUID(as_uuid=True), ForeignKey("production_users.id"), nullable=False)

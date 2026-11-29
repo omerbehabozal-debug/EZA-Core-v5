@@ -21,6 +21,7 @@ from backend.services.business_yansi.grounded_answers import (
     source_sentences,
 )
 from backend.services.business_yansi.retrieval import (
+    SiblingRetrievalError,
     authorize_retrieved_sources,
     fold_turkish,
     list_sibling_chunks,
@@ -89,6 +90,16 @@ def _document_identity(chunks):
     })
 
 
+def _lexical_relevant(text, question):
+    """Term / product-code overlap without commercial-topic short-circuit."""
+    folded = fold_turkish(text)
+    for code in _asked_codes(question, None) or []:
+        if fold_turkish(code) in folded:
+            return True
+    terms = re.findall(r"[0-9A-Za-zÇĞİÖŞÜçğıöşü]{4,}", fold_turkish(question or ""))
+    return any(term in folded for term in terms)
+
+
 def _relevant(text, question):
     topics = set(commercial_topics(question))
     chunk_topics = set(commercial_topics(text))
@@ -97,13 +108,10 @@ def _relevant(text, question):
     if topics and scopes_in(text) and not chunk_topics:
         return True
     if topics:
+        # Commercial questions stay strict here; V2 may soft-promote lexical
+        # hits after the commercial scan (see build_business_context).
         return False
-    folded = fold_turkish(text)
-    for code in _asked_codes(question, None) or []:
-        if fold_turkish(code) in folded:
-            return True
-    terms = re.findall(r"[0-9A-Za-zÇĞİÖŞÜçğıöşü]{4,}", fold_turkish(question or ""))
-    return any(term in folded for term in terms)
+    return _lexical_relevant(text, question)
 
 
 def _claims(text):
@@ -206,11 +214,23 @@ def _section_tokens(text, model):
 
 async def _expand_siblings(business_id, version_ids, sibling_loader, db):
     if sibling_loader is not None:
-        loaded = await sibling_loader(business_id, version_ids)
+        try:
+            loaded = await sibling_loader(business_id, version_ids)
+        except SiblingRetrievalError as exc:
+            return [], exc.reason or "sibling_unavailable"
+        except Exception:
+            return [], "sibling_unavailable"
         return list(loaded or []), None
     if db is None:
         return [], None
-    listed = await list_sibling_chunks(db, business_id, version_ids)
+    try:
+        listed = await list_sibling_chunks(db, business_id, version_ids)
+    except SiblingRetrievalError as exc:
+        return [], exc.reason or "sibling_unavailable"
+    except Exception:
+        return [], "sibling_unavailable"
+    if not isinstance(listed, dict):
+        return [], "sibling_unavailable"
     if listed.get("reason") not in {None, "empty"}:
         return [], listed.get("reason") or "sibling_unavailable"
     return list(listed.get("chunks") or []), None
@@ -227,6 +247,7 @@ async def build_business_context(
     authorize_fn=None,
     db=None,
     answer_model=ANSWER_MODEL,
+    strict_commercial_relevance: bool = True,
 ):
     """Assemble one tenant package. This does not call a model or a live route.
 
@@ -234,6 +255,13 @@ async def build_business_context(
     chunks of the same knowledge version are included only when a sibling read
     succeeds and ``authorize_fn`` grants them. Without a database or a loader,
     the supplied rows are the whole document set.
+
+    ``strict_commercial_relevance`` (V1 default True): a commercial/price
+    question with no commercial-topic overlap in authorized sources is
+    ``attribute_absent``. When False (V2 conversational), lexically related
+    authorized sources may still enter the package so Knowledge Pool + creator
+    evidence are not discarded solely because the question used a commercial
+    stem; inventing prices remains forbidden downstream.
     """
     if not isinstance(token_budget, int) or isinstance(token_budget, bool) or token_budget < 1:
         return _blocked("token_budget", [], "absent", 0)
@@ -348,7 +376,33 @@ async def build_business_context(
             else:
                 extras.append(record)
     if question_topics and not relevant:
-        return _blocked("attribute_absent", asked or documents[0]["identity"]["codes"], documents[0]["identity"]["origin"], token_budget)
+        if strict_commercial_relevance:
+            return _blocked(
+                "attribute_absent",
+                asked or documents[0]["identity"]["codes"],
+                documents[0]["identity"]["origin"],
+                token_budget,
+            )
+        # V2 soft path: keep lexically related authorized evidence in-play so
+        # creator/KV text can answer capability follow-ups; still absent when
+        # nothing overlaps the question terms.
+        soft = []
+        soft_extras = []
+        for record in extras:
+            _document, chunk = record
+            if _lexical_relevant(chunk.get("text") or "", question):
+                soft.append(record)
+            else:
+                soft_extras.append(record)
+        if not soft:
+            return _blocked(
+                "attribute_absent",
+                asked or documents[0]["identity"]["codes"],
+                documents[0]["identity"]["origin"],
+                token_budget,
+            )
+        relevant = soft
+        extras = soft_extras
     selected = []
     used = 0
     for document, chunk in relevant:

@@ -407,10 +407,16 @@ async def _find_identity(
 
 
 async def _find_user_by_email(db: AsyncSession, email: str) -> User | None:
+    """Platform-realm email lookup only — never silently cross into Corporate."""
+    from backend.auth.identity_realm import REALM_PLATFORM
+
     result = await db.execute(
         select(User)
         .options(production_users_safe_load())
-        .where(User.email == normalize_email(email))
+        .where(
+            User.email == normalize_email(email),
+            User.identity_realm == REALM_PLATFORM,
+        )
     )
     return result.scalar_one_or_none()
 

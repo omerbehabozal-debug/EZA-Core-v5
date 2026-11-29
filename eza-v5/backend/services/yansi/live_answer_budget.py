@@ -43,7 +43,8 @@ REDIS_EVAL_BUDGET_SECONDS = 2.0
 # Micro-USD integer accounting (1 USD = 1_000_000 micro).
 _MICRO = Decimal("1000000")
 
-Outcome = Literal["settled", "released", "uncertain"]
+# Canonical settle modes. ``released`` is accepted as an alias of ``release``.
+Outcome = Literal["settled", "release", "released", "uncertain"]
 
 # User-facing Turkish copy — no codes, model names, or dollar amounts.
 USER_MESSAGES = {
@@ -92,11 +93,14 @@ end
 if biz_cnt_key ~= '' and biz_lim >= 0 then
   if read_int(biz_cnt_key) + 1 > biz_lim then return {'deny', 'quota_business'} end
 end
-if biz_usd_key ~= '' and biz_usd_lim >= 0 then
-  if read_int(biz_usd_key) + reserve_micro > biz_usd_lim then return {'deny', 'budget_business'} end
-end
-if plat_usd_key ~= '' and plat_usd_lim >= 0 then
-  if read_int(plat_usd_key) + reserve_micro > plat_usd_lim then return {'deny', 'budget_platform'} end
+-- Zero-cost paths (exact frozen match) skip USD ceilings; count quotas still apply.
+if reserve_micro > 0 then
+  if biz_usd_key ~= '' and biz_usd_lim >= 0 then
+    if read_int(biz_usd_key) + reserve_micro > biz_usd_lim then return {'deny', 'budget_business'} end
+  end
+  if plat_usd_key ~= '' and plat_usd_lim >= 0 then
+    if read_int(plat_usd_key) + reserve_micro > plat_usd_lim then return {'deny', 'budget_platform'} end
+  end
 end
 
 local function bump_cnt(key)
@@ -106,7 +110,7 @@ local function bump_cnt(key)
 end
 
 local function bump_usd(key, amount)
-  if key == nil or key == '' then return end
+  if key == nil or key == '' or amount == 0 then return end
   local n = redis.call('INCRBY', key, amount)
   if n == amount then redis.call('PEXPIRE', key, ttl_ms) end
 end
@@ -368,11 +372,24 @@ def _keys_for(
 
 
 def _use_memory_ledger() -> bool:
-    return os.getenv("BILIGN_LIVE_ANSWER_LEDGER", "").strip().lower() in {
-        "memory",
-        "test",
-        "inmemory",
-    }
+    """Memory ledger is test-only. Production must never select it."""
+    raw = os.getenv("BILIGN_LIVE_ANSWER_LEDGER", "").strip().lower()
+    wants_memory = raw in {"memory", "test", "inmemory"}
+    if not wants_memory:
+        return False
+    try:
+        from backend.security.production_surface import is_production_runtime
+
+        if is_production_runtime():
+            logger.error("live_answer_memory_ledger_blocked_in_production")
+            raise LiveAnswerBudgetError("budget_unavailable")
+    except LiveAnswerBudgetError:
+        raise
+    except Exception:
+        # If settings cannot be loaded, fail closed away from memory.
+        logger.warning("live_answer_ledger_env_probe_failed")
+        raise LiveAnswerBudgetError("budget_unavailable")
+    return True
 
 
 async def _redis():
@@ -408,11 +425,13 @@ async def _memory_reserve(
     business_id: str,
     day: str,
     ttl_ms: int,
+    reserve_micro: int | None = None,
 ) -> LiveAnswerReservation:
     user_key, ip_key, biz_cnt, biz_usd, plat_usd, lease = _keys_for(
         day=day, user_id=user_id, ip_hash=ip_hash, business_id=business_id
     )
     token = uuid.uuid4().hex
+    micro = limits.reserve_micro if reserve_micro is None else max(0, int(reserve_micro))
     async with _MEMORY_LOCK:
         def cnt(key: str) -> int:
             return int(_MEMORY_COUNTERS.get(key, 0)) if key else 0
@@ -423,19 +442,21 @@ async def _memory_reserve(
             raise LiveAnswerBudgetError("quota_anon")
         if cnt(biz_cnt) + 1 > limits.business_daily:
             raise LiveAnswerBudgetError("quota_business")
-        if cnt(biz_usd) + limits.reserve_micro > limits.business_usd_micro:
-            raise LiveAnswerBudgetError("budget_business")
-        if cnt(plat_usd) + limits.reserve_micro > limits.platform_usd_micro:
-            raise LiveAnswerBudgetError("budget_platform")
+        if micro > 0:
+            if cnt(biz_usd) + micro > limits.business_usd_micro:
+                raise LiveAnswerBudgetError("budget_business")
+            if cnt(plat_usd) + micro > limits.platform_usd_micro:
+                raise LiveAnswerBudgetError("budget_platform")
 
         for key in (user_key, ip_key, biz_cnt):
             if key:
                 _MEMORY_COUNTERS[key] = cnt(key) + 1
-        _MEMORY_COUNTERS[biz_usd] = cnt(biz_usd) + limits.reserve_micro
-        _MEMORY_COUNTERS[plat_usd] = cnt(plat_usd) + limits.reserve_micro
+        if micro > 0:
+            _MEMORY_COUNTERS[biz_usd] = cnt(biz_usd) + micro
+            _MEMORY_COUNTERS[plat_usd] = cnt(plat_usd) + micro
         _MEMORY_LEASES[lease] = {
             "token": token,
-            "reserve_micro": limits.reserve_micro,
+            "reserve_micro": micro,
             "user_key": user_key,
             "ip_key": ip_key,
             "biz_cnt_key": biz_cnt,
@@ -447,7 +468,7 @@ async def _memory_reserve(
     return LiveAnswerReservation(
         token=token,
         lease_key=lease,
-        reserve_micro=limits.reserve_micro,
+        reserve_micro=micro,
         business_id=business_id,
         day=day,
     )
@@ -502,8 +523,13 @@ async def reserve_live_answer(
     user_id: str | None,
     ip_hash: str | None,
     now: datetime | None = None,
+    costed: bool = True,
 ) -> LiveAnswerReservation:
-    """Atomically reserve one live-answer attempt. Fail closed on ledger errors."""
+    """Atomically reserve one live-answer attempt. Fail closed on ledger errors.
+
+    ``costed=False`` still consumes daily count quotas but reserves 0 USD
+    (exact frozen match / zero-provider-cost paths).
+    """
     biz = str(business_id or "").strip().lower()
     if not biz:
         raise LiveAnswerBudgetError("budget_unavailable")
@@ -514,6 +540,7 @@ async def reserve_live_answer(
     ip = (ip_hash or "").strip() or None
     if uid is None and ip is None:
         raise LiveAnswerBudgetError("budget_unavailable")
+    reserve_micro = limits.reserve_micro if costed else 0
 
     if _use_memory_ledger():
         return await _memory_reserve(
@@ -523,6 +550,7 @@ async def reserve_live_answer(
             business_id=biz,
             day=day,
             ttl_ms=ttl_ms,
+            reserve_micro=reserve_micro,
         )
 
     user_key, ip_key, biz_cnt, biz_usd, plat_usd, lease = _keys_for(
@@ -541,7 +569,7 @@ async def reserve_live_answer(
             limits.business_daily,
             limits.business_usd_micro,
             limits.platform_usd_micro,
-            limits.reserve_micro,
+            reserve_micro,
             ttl_ms,
             token,
         ],
@@ -554,10 +582,19 @@ async def reserve_live_answer(
     return LiveAnswerReservation(
         token=token,
         lease_key=lease,
-        reserve_micro=limits.reserve_micro,
+        reserve_micro=reserve_micro,
         business_id=biz,
         day=day,
     )
+
+
+def _canonical_outcome(outcome: str | None) -> str:
+    raw = str(outcome or "").strip().lower()
+    if raw in {"release", "released"}:
+        return "release"
+    if raw in {"settled", "uncertain"}:
+        return raw
+    return "uncertain"
 
 
 async def settle_live_answer(
@@ -569,6 +606,7 @@ async def settle_live_answer(
 ) -> None:
     if reservation is None:
         return
+    outcome = _canonical_outcome(outcome)  # type: ignore[assignment]
     actual = None
     if outcome == "settled":
         actual = estimate_usage_micro(

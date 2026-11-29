@@ -554,6 +554,18 @@ async def create_conversation_draft_v2(
         cover_asset_id=str(cover_uuid).lower() if cover_uuid else None,
         cover_asset_revision=cover_rev,
     )
+    # Additive policy binding for classified tenants only — content_digest unchanged.
+    from backend.models.business_yansi import BusinessProfile
+    from backend.services.yansi.draft_policy_binding import build_draft_policy_binding
+
+    brand = await db.get(BusinessProfile, biz)
+    policy_snapshot, digest_contract = build_draft_policy_binding(
+        business_id=biz,
+        product_kind=getattr(brand, "product_kind", None) if brand else None,
+        product_revision=getattr(brand, "product_revision", None) if brand else None,
+        workflow_mode=getattr(brand, "workflow_mode", None) if brand else None,
+        workflow_revision=getattr(brand, "workflow_revision", None) if brand else None,
+    )
     row = YansiV2ConversationDraft(
         id=uuid.uuid4(),
         business_id=biz,
@@ -565,6 +577,8 @@ async def create_conversation_draft_v2(
         cover_asset_id=cover_uuid,
         cover_asset_revision=cover_rev,
         content_digest=digest,
+        effective_policy_snapshot=policy_snapshot,
+        digest_contract_version=digest_contract,
         status="draft",
         revision=1,
         created_by=actor_id,
@@ -656,6 +670,17 @@ async def revise_conversation_draft_v2(
         cover_asset_id=str(cover_uuid).lower() if cover_uuid else None,
         cover_asset_revision=cover_rev,
     )
+    from backend.models.business_yansi import BusinessProfile
+    from backend.services.yansi.draft_policy_binding import build_draft_policy_binding
+
+    brand = await db.get(BusinessProfile, biz)
+    policy_snapshot, digest_contract = build_draft_policy_binding(
+        business_id=biz,
+        product_kind=getattr(brand, "product_kind", None) if brand else None,
+        product_revision=getattr(brand, "product_revision", None) if brand else None,
+        workflow_mode=getattr(brand, "workflow_mode", None) if brand else None,
+        workflow_revision=getattr(brand, "workflow_revision", None) if brand else None,
+    )
     row.title = title_text
     row.summary = summary_text
     row.turns = normalized_turns
@@ -664,6 +689,8 @@ async def revise_conversation_draft_v2(
     row.cover_asset_id = cover_uuid
     row.cover_asset_revision = cover_rev
     row.content_digest = digest
+    row.effective_policy_snapshot = policy_snapshot
+    row.digest_contract_version = digest_contract
     row.status = "draft"
     row.revision = int(row.revision) + 1
     _clear_approval(row)
@@ -750,7 +777,9 @@ async def transition_conversation_draft_v2(
     await db.flush()
     if commit:
         await db.commit()
-        await db.refresh(row)
+    # Always refresh so draft_public_dto never lazy-loads expired columns
+    # (critical for commit=False atomic publish adapters).
+    await db.refresh(row)
     return draft_public_dto(row)
 
 

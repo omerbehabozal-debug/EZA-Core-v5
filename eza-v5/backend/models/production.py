@@ -7,7 +7,7 @@ EZA Core V6 - Persistent PostgreSQL Models
 import uuid
 from datetime import datetime
 from typing import Optional, Dict, Any
-from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Integer, JSON, Text, UniqueConstraint
+from sqlalchemy import Column, String, Boolean, DateTime, ForeignKey, Integer, JSON, Text, UniqueConstraint, CheckConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import load_only, relationship
 from sqlalchemy.sql import func
@@ -25,6 +25,8 @@ class User(Base):
     email = Column(String(255), unique=True, index=True, nullable=False)
     password_hash = Column(String(255), nullable=True)  # Phase 8.7.1 — nullable for social-only users
     role = Column(String(50), nullable=False, index=True)  # admin, org_admin, user, ops, regulator, REGULATOR_READONLY, REGULATOR_AUDITOR
+    # 07I.5A.4-A — server-controlled identity realm. role="corporate" is NOT a realm.
+    identity_realm = Column(String(16), nullable=False, default="platform", server_default="platform", index=True)
     is_active = Column(Boolean, nullable=False, default=True, index=True)  # User account active status
     is_internal_test_user = Column(Boolean, nullable=True, default=False)  # Internal audit/testing flag (regulator test users, etc.)
     mirror_plan = Column(String(20), nullable=False, default="free", index=True)  # free, plus — legacy Mirror entitlement
@@ -36,6 +38,12 @@ class User(Base):
     # column makes every login/register SELECT/INSERT 500 if the column is absent.
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+    __table_args__ = (
+        CheckConstraint(
+            "identity_realm IN ('platform', 'corporate')",
+            name="ck_production_users_identity_realm",
+        ),
+    )
     
     # Relationships - Use fully qualified paths for production models to avoid conflicts
     organization_users = relationship("backend.models.production.OrganizationUser", back_populates="user", cascade="all, delete-orphan")
@@ -50,6 +58,11 @@ class User(Base):
         "backend.models.production.UserCapability",
         back_populates="user",
         foreign_keys="UserCapability.user_id",
+        cascade="all, delete-orphan",
+    )
+    auth_sessions = relationship(
+        "backend.models.production.AuthSession",
+        back_populates="user",
         cascade="all, delete-orphan",
     )
 
@@ -91,6 +104,7 @@ def production_users_safe_load():
         User.email,
         User.password_hash,
         User.role,
+        User.identity_realm,
         User.is_active,
         User.is_internal_test_user,
         User.mirror_plan,
@@ -98,6 +112,67 @@ def production_users_safe_load():
         User.public_display_name,
         User.created_at,
         User.updated_at,
+    )
+
+
+class AuthSession(Base):
+    """07I.5A.4-A — revocable server-side session binding (Corporate foundation)."""
+
+    __tablename__ = "auth_sessions"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("production_users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    identity_realm = Column(String(16), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False)
+    revoked_at = Column(DateTime(timezone=True), nullable=True)
+
+    user = relationship("backend.models.production.User", back_populates="auth_sessions")
+
+    __table_args__ = (
+        CheckConstraint(
+            "identity_realm IN ('platform', 'corporate')",
+            name="ck_auth_sessions_identity_realm",
+        ),
+    )
+
+
+class ProvisioningReceipt(Base):
+    """07I.5A.4-D — durable idempotency receipt for shared tenant provisioning.
+
+    Unique on (operation_namespace, principal_user_id, idempotency_key).
+    Only successful provisioning writes a receipt (same transaction).
+    """
+
+    __tablename__ = "provisioning_receipts"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    operation_namespace = Column(String(64), nullable=False, index=True)
+    principal_user_id = Column(
+        UUID(as_uuid=True),
+        ForeignKey("production_users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    idempotency_key = Column(String(128), nullable=False)
+    request_digest = Column(String(64), nullable=False)
+    result_payload = Column(JSON, nullable=False, default=dict)
+    organization_id = Column(UUID(as_uuid=True), nullable=True)
+    business_id = Column(UUID(as_uuid=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "operation_namespace",
+            "principal_user_id",
+            "idempotency_key",
+            name="uq_provisioning_receipt_key",
+        ),
     )
 
 
@@ -184,8 +259,9 @@ class OrganizationUser(Base):
     organization = relationship("backend.models.production.Organization", back_populates="organization_users")
     user = relationship("backend.models.production.User", back_populates="organization_users")
     
-    # Unique constraint: user can only have one role per organization
+    # Unique constraint: user can only have one membership row per organization
     __table_args__ = (
+        UniqueConstraint("org_id", "user_id", name="uq_production_org_user_pair"),
         {"sqlite_autoincrement": True},
     )
 

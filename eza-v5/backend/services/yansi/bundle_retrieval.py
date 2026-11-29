@@ -9,6 +9,7 @@ from __future__ import annotations
 from typing import Any, Callable, Awaitable
 
 from backend.services.business_yansi.retrieval import (
+    SiblingRetrievalError,
     authorize_retrieved_sources,
     list_sibling_chunks,
     search_public_knowledge,
@@ -96,7 +97,12 @@ def scoped_authorize_fn(context: GroundedPublicationContext):
 
 
 def scoped_sibling_loader(context: GroundedPublicationContext, db=None):
-    """Sibling expansion intersected with the sealed allowlist."""
+    """Sibling expansion intersected with the sealed allowlist.
+
+    Successful empty reads return ``[]``. Source-read failures raise
+    ``SiblingRetrievalError`` so packaging fails closed instead of treating the
+    miss as a complete document.
+    """
 
     async def load(business_id, version_ids):
         if str(business_id).lower() != context.business_id:
@@ -110,14 +116,22 @@ def scoped_sibling_loader(context: GroundedPublicationContext, db=None):
             return []
         if db is None:
             return []
-        listed = await list_sibling_chunks(
-            db,
-            business_id,
-            allowed,
-            allowed_knowledge_version_ids=context.usage_knowledge_version_ids,
-        )
-        if listed.get("reason") not in {None, "empty"}:
-            return []
+        try:
+            listed = await list_sibling_chunks(
+                db,
+                business_id,
+                allowed,
+                allowed_knowledge_version_ids=context.usage_knowledge_version_ids,
+            )
+        except SiblingRetrievalError:
+            raise
+        except Exception as exc:
+            raise SiblingRetrievalError("sibling_failed") from exc
+        if not isinstance(listed, dict):
+            raise SiblingRetrievalError("sibling_failed")
+        reason = listed.get("reason")
+        if reason not in {None, "empty"}:
+            raise SiblingRetrievalError(str(reason or "sibling_failed"))
         chunks = []
         for chunk in listed.get("chunks") or []:
             version_id = str(chunk.get("knowledge_version_id") or "").lower()
@@ -168,6 +182,33 @@ def creator_text_evidence(context: GroundedPublicationContext) -> list[dict[str,
             "viewAllowed": bool(item.get("viewAllowed")),
             "provenanceType": "creator",
             "contentDigest": item["contentDigest"],
+        })
+    return rows
+
+
+def frozen_qa_evidence(context: GroundedPublicationContext) -> list[dict[str, Any]]:
+    """Server-verified frozen Q/A pairs as bounded evidence (distinct provenance).
+
+    Skips pairs whose Q/A text is already present as creator_text to avoid
+    duplicate token spend. Exact-match still uses ``frozen_qa_pairs`` directly.
+    """
+    creator_texts = {
+        (row.get("text") or "").strip()
+        for row in creator_text_evidence(context)
+    }
+    rows = []
+    for question, answer, step in context.frozen_qa_pairs or ():
+        text = f"Q: {question}\nA: {answer}"
+        if text.strip() in creator_texts:
+            continue
+        rows.append({
+            "stepIndex": int(step),
+            "title": f"Frozen turn {int(step)}",
+            "text": text,
+            "question": question,
+            "answer": answer,
+            "viewAllowed": True,
+            "provenanceType": "frozen_qa",
         })
     return rows
 

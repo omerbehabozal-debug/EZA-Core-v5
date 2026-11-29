@@ -321,6 +321,11 @@ def _result_payload(
         "publicationVersion": publication.publication_version,
         "approvalMetadata": publication.approval_metadata,
     }
+    if publication.answer_policy is not None:
+        contract["answerPolicy"] = publication.answer_policy
+    if getattr(publication, "contract_version", None) == pub.CONTRACT_VERSION_V21:
+        # v2.1 public projection also expects sealed bundle hash when present.
+        contract["knowledgeBundleHash"] = bundle_version.bundle_hash
     public = to_public_conversation_publication_dto(
         contract=contract,
         slug=node.slug,
@@ -345,10 +350,12 @@ def _result_payload(
         "slug": node.slug,
         "draftId": str(draft.id).lower(),
         "publicationVersion": publication.publication_version,
+        "contractVersion": publication.contract_version,
         "contractHash": publication.contract_hash,
         "manifestHash": publication.manifest_hash,
         "bundleVersionId": str(bundle_version.id).lower(),
         "bundleHash": bundle_version.bundle_hash,
+        "answerPolicy": publication.answer_policy,
         "curiosityQuestion": public["conversation"]["curiosityQuestion"],
         "turnCount": public["conversation"]["turnCount"],
         "public": public,
@@ -367,6 +374,8 @@ async def publish_approved_conversation_v2(
     expected_current_version: int | None = None,
     idempotency_key: str | None = None,
     commit: bool = True,
+    seal_answer_policy: dict[str, Any] | None = None,
+    allow_inactive_v21_writer: bool = False,
 ) -> dict[str, Any]:
     """Atomically publish an approved frozen conversation draft.
 
@@ -374,6 +383,9 @@ async def publish_approved_conversation_v2(
     - draft row locked; approval revision/digest re-checked
     - knowledge + media revision pins re-checked
     - node version token + idempotency key (same as image V2)
+
+    ``seal_answer_policy`` + ``allow_inactive_v21_writer`` exercise v2.1 sealing
+    through authorized fixtures only (V21_WRITER_ACTIVATION_ENABLED stays False).
     """
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
@@ -386,7 +398,14 @@ async def publish_approved_conversation_v2(
         idempotency_key = key
 
     try:
-        await drafts._lock_actor_context(db, biz, actor_id, minimum="owner")
+        business, _actor = await drafts._lock_actor_context(db, biz, actor_id, minimum="owner")
+        from backend.services.business_yansi.brand_publication_eligibility import (
+            public_publish_block_reason,
+        )
+
+        blocked = public_publish_block_reason(business)
+        if blocked is not None:
+            raise ConversationPublishV2Error(blocked)
         draft = await drafts._load_draft_for_update(db, business_id=biz, draft_id=draft_uuid)
     except drafts.ConversationDraftV2Error as exc:
         raise _map_draft_error(exc) from exc
@@ -588,16 +607,33 @@ async def publish_approved_conversation_v2(
         ),
         "note": draft.approval_note,
     }
+    # confirmationKind stays on draft.effective_policy_snapshot (structural) and
+    # adapter response — not injected into sealed ApprovalMetadata (Strict schema /
+    # existing contract hashes must remain unchanged).
     try:
-        contract = pub.build_contract(
-            node_id=str(node.id),
-            response_policy="grounded",
-            content_kind=content_kind,
-            content_manifest=manifest,
-            publication_version=publication_version,
-            knowledge_bundle_version_ref=str(bundle_version.id).lower(),
-            approval_metadata=approval_metadata,
-        )
+        if seal_answer_policy is not None:
+            contract = pub.build_contract_v21(
+                node_id=str(node.id),
+                response_policy="grounded",
+                content_kind=content_kind,
+                content_manifest=manifest,
+                publication_version=publication_version,
+                answer_policy=seal_answer_policy,
+                knowledge_bundle_version_ref=str(bundle_version.id).lower(),
+                knowledge_bundle_hash=bundle_hash,
+                approval_metadata=approval_metadata,
+                allow_inactive_writer=allow_inactive_v21_writer,
+            )
+        else:
+            contract = pub.build_contract(
+                node_id=str(node.id),
+                response_policy="grounded",
+                content_kind=content_kind,
+                content_manifest=manifest,
+                publication_version=publication_version,
+                knowledge_bundle_version_ref=str(bundle_version.id).lower(),
+                approval_metadata=approval_metadata,
+            )
     except pub.YansiV2ContractError as exc:
         raise ConversationPublishV2Error(exc.code) from exc
 
@@ -614,6 +650,7 @@ async def publish_approved_conversation_v2(
         knowledge_bundle_version_ref=contract["knowledgeBundleVersionRef"],
         knowledge_bundle_version_id=bundle_version.id,
         approval_metadata=contract.get("approvalMetadata"),
+        answer_policy=contract.get("answerPolicy"),
     )
     db.add(publication)
 

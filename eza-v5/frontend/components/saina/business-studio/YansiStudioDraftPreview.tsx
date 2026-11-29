@@ -8,6 +8,8 @@
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import YansiProductCard from '@/components/mirror/YansiProductCard';
 import BusinessMediaBlocks from '@/components/mirror-landing/BusinessMediaBlocks';
+import MirrorFrozenReplay from '@/components/mirror-landing/MirrorFrozenReplay';
+import { YansiExperienceSessionProvider } from '@/components/mirror-landing/YansiExperienceSession';
 import SainaDesktopChatLayout from '@/components/saina/SainaDesktopChatLayout';
 import MessageList, { type MessageListMessage } from '@/components/standalone/MessageList';
 import SainaMessageBody from '@/components/standalone/SainaMessageBody';
@@ -16,9 +18,12 @@ import {
   SAINA_DISCOVER_OPEN_CTA,
   SAINA_DISCOVER_OPEN_CTA_SHORT,
 } from '@/lib/eza/mirror-network/discoverCopy';
+import { mapStudioDraftPreviewToFrozenArtifact } from '@/lib/eza/mirror/journey/mapStudioDraftPreviewToFrozenArtifact';
 import { DEFAULT_YANSI_READING } from '@/lib/eza/mirror/yansiReadingPreferences';
 import type { YansiV2ConversationPreview } from '@/lib/eza/yansiV2ConversationCreate';
 import '@/styles/saina-my-page.css';
+import '@/styles/saina-mirror.css';
+import '@/styles/saina-yansi-desktop.css';
 import '@/styles/yansi-reel-responsive.css';
 
 export type YansiStudioDraftPreviewMode = 'discover' | 'experience';
@@ -38,6 +43,8 @@ type Props = {
   fixtureCoverUrl?: string | null;
   /** Parallel to turns — fixture image URLs (same index as turnMediaAssetIds). */
   fixtureTurnMediaUrls?: Array<string | null | undefined>;
+  /** 08A — immersive Deneyimle preview (fullscreen cover background). */
+  fullscreen?: boolean;
 };
 
 function revokeObjectUrl(url: string | null | undefined) {
@@ -186,6 +193,7 @@ export default function YansiStudioDraftPreview({
   turnMediaAssetIds = [],
   fixtureCoverUrl = null,
   fixtureTurnMediaUrls = [],
+  fullscreen = false,
 }: Props) {
   const reading = DEFAULT_YANSI_READING;
   const fetchedCoverUrl = useBrandAssetUrl(
@@ -226,6 +234,17 @@ export default function YansiStudioDraftPreview({
       ];
     });
   }, [preview.turns]);
+
+  const frozenArtifact = useMemo(
+    () =>
+      mapStudioDraftPreviewToFrozenArtifact({
+        preview,
+        businessId,
+        brandName,
+        sceneImageUrl: coverUrl,
+      }),
+    [preview, businessId, brandName, coverUrl],
+  );
 
   const sources = (
     <StudioSourcesAnnotation rows={preview.linkedKnowledge} />
@@ -282,12 +301,55 @@ export default function YansiStudioDraftPreview({
     );
   }
 
+  // Fullscreen Deneyimle: reuse published MirrorFrozenReplay stack (not MessageList dump).
+  if (fullscreen && frozenArtifact) {
+    return (
+      <div
+        className="biz-conv-preview-stack biz-conv-preview-stack--fullscreen"
+        data-testid="biz-conv-preview-stack"
+        data-fullscreen="true"
+        data-yansi-preview-stack="frozen-replay"
+      >
+        <div
+          className="yansi-studio-experience-preview yansi-studio-experience-preview--fullscreen"
+          data-testid="biz-conv-preview-experience"
+          data-yansi-studio-preview="experience"
+          data-yansi-preview-fullscreen="true"
+        >
+          <YansiExperienceSessionProvider slug={frozenArtifact.slug}>
+            <MirrorFrozenReplay
+              artifact={frozenArtifact}
+              desktopIdentity={{
+                title:
+                  frozenArtifact.publicTitle ||
+                  frozenArtifact.publicSummary ||
+                  frozenArtifact.slug,
+                displayName:
+                  frozenArtifact.businessPublisher?.displayName || brandName || 'Business',
+                authorUserId: frozenArtifact.authorUserId,
+                honorific: null,
+                avatarUrl: null,
+                timeLabel: null,
+                businessLabel: 'Business',
+              }}
+            />
+          </YansiExperienceSessionProvider>
+        </div>
+      </div>
+    );
+  }
+
   return (
-    <div className="biz-conv-preview-stack" data-testid="biz-conv-preview-stack">
+    <div
+      className="biz-conv-preview-stack"
+      data-testid="biz-conv-preview-stack"
+      data-fullscreen="false"
+    >
       <div
         className="yansi-desktop-experience saina-main yansi-studio-experience-preview"
         data-testid="biz-conv-preview-experience"
         data-yansi-studio-preview="experience"
+        data-yansi-preview-fullscreen="false"
         data-reading-mode={reading.mode}
       >
         <StudioExperienceScene sceneUrl={coverUrl} />

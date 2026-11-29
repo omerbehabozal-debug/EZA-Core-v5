@@ -108,7 +108,8 @@ async def _orchestrated(question, history, provider, db):
         )
         return {
             'assistant_answer': produced.get('assistant_answer') or produced.get('answer') or NO_INFORMATION,
-            'sources': produced.get('display_sources') or produced.get('sources') or [],
+            # Public metadata: display_sources only (empty list is valid).
+            'sources': list(produced.get('display_sources') or []),
             'business_grounded': True,
             'yansi_v2_grounded': True,
             'reason': produced.get('reason'),

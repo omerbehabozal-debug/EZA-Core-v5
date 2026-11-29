@@ -26,6 +26,10 @@ import { parseBusinessMediaBlocks, type PublicBusinessBlock } from '@/lib/eza/mi
 import Link from 'next/link';
 import { useSearchParams } from 'next/navigation';
 import { buildProfileAvatarDisplaySrc } from '@/lib/eza/profile/avatarDisplayUrl';
+import {
+  BUSINESS_FINAL_NAV,
+  resolveBusinessFinalUx,
+} from '@/lib/eza/business/finalUx';
 
 const tabs = [
   'Genel Bakış',
@@ -148,11 +152,17 @@ export default function SainaBusinessManager() {
   const [assets, setAssets] = useState<BrandAsset[]>([]);
   const [drafts, setDrafts] = useState<Draft[]>([]);
   const [publications, setPublications] = useState<Publication[]>([]);
-  const [overviewStats, setOverviewStats] = useState({ draftCount: 0, usableKnowledgeCount: 0 });
+  const [overviewStats, setOverviewStats] = useState({
+    draftCount: 0,
+    publishedCount: 0,
+    usableKnowledgeCount: 0,
+  });
   const [brandLoading, setBrandLoading] = useState(false);
   const [sectionLoading, setSectionLoading] = useState<Partial<Record<SectionKey, boolean>>>({});
   const [loadedSections, setLoadedSections] = useState<Partial<Record<SectionKey, boolean>>>({});
-  const [tab, setTab] = useState<(typeof tabs)[number]>('Genel Bakış');
+  const finalUx = resolveBusinessFinalUx(searchParams?.get('finalUx') ?? null);
+  const navTabs = (finalUx ? BUSINESS_FINAL_NAV : tabs) as readonly string[];
+  const [tab, setTab] = useState<string>('Genel Bakış');
   const [admin, setAdmin] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -182,7 +192,11 @@ export default function SainaBusinessManager() {
   const roleRef = useRef(role);
   roleRef.current = role;
   const editor = role === 'editor' || role === 'owner';
-  const publicCount = publications.filter((p) => p.visibility === 'public').length;
+  const legacyPublicCount = publications.filter((p) => p.visibility === 'public').length;
+  const publicCount =
+    overviewStats.publishedCount > 0
+      ? overviewStats.publishedCount
+      : legacyPublicCount + v2Drafts.filter((d) => d.status === 'published').length;
   const draftCount = overviewStats.draftCount;
   const usableKnowledgeCount = overviewStats.usableKnowledgeCount;
   const headerBrand = business || items.find((row) => row.id === selected) || null;
@@ -205,7 +219,11 @@ export default function SainaBusinessManager() {
       business: Business;
       role: string;
       publications: Publication[];
-      stats?: { draftCount?: number; usableKnowledgeCount?: number };
+      stats?: {
+        draftCount?: number;
+        publishedCount?: number;
+        usableKnowledgeCount?: number;
+      };
     }>(`/${id}/overview`);
     if (selectedRef.current !== id) return null;
     setBusiness(overview.business);
@@ -213,6 +231,7 @@ export default function SainaBusinessManager() {
     setPublications(overview.publications);
     setOverviewStats({
       draftCount: Number(overview.stats?.draftCount ?? 0),
+      publishedCount: Number(overview.stats?.publishedCount ?? 0),
       usableKnowledgeCount: Number(overview.stats?.usableKnowledgeCount ?? 0),
     });
     return overview;
@@ -361,7 +380,7 @@ export default function SainaBusinessManager() {
     setDrafts([]);
     setPublications([]);
     setMembers([]);
-    setOverviewStats({ draftCount: 0, usableKnowledgeCount: 0 });
+    setOverviewStats({ draftCount: 0, publishedCount: 0, usableKnowledgeCount: 0 });
     setLoadedSections({});
     setSectionLoading({});
     setCoverAiEnabled(false);
@@ -377,7 +396,7 @@ export default function SainaBusinessManager() {
     setLogoFile(null);
     setLogoPreview(null);
     setEditDraft(null);
-    setTab('Genel Bakış');
+    setTab(finalUx ? 'Yansılarım' : 'Genel Bakış');
     if (!selected) {
       setBrandLoading(false);
       return;
@@ -437,7 +456,7 @@ export default function SainaBusinessManager() {
     };
   }, [selected, tab]);
 
-  function goToTab(next: (typeof tabs)[number]) {
+  function goToTab(next: string) {
     if (tab === 'Bilgi Havuzu' && knowledgeUi.formOpen && knowledgeUi.dirty && next !== 'Bilgi Havuzu') {
       if (!window.confirm('Kaydedilmemiş değişiklikler var. Çıkmak istiyor musunuz?')) return;
       setKnowledgeUi({ formOpen: false, dirty: false });
@@ -693,7 +712,7 @@ export default function SainaBusinessManager() {
                   setDrafts([]);
                   setPublications([]);
                   setMembers([]);
-                  setOverviewStats({ draftCount: 0, usableKnowledgeCount: 0 });
+                  setOverviewStats({ draftCount: 0, publishedCount: 0, usableKnowledgeCount: 0 });
                   setLoadedSections({});
                   setSectionLoading({});
                   setCoverAiEnabled(false);
@@ -728,8 +747,8 @@ export default function SainaBusinessManager() {
       <fieldset disabled={busy}>
         {selected ? (
           <div className="biz-body">
-            <nav className="biz-nav" aria-label="Business bölümleri">
-              {tabs.map((t) => (
+            <nav className="biz-nav" aria-label="Business bölümleri" data-final-ux={finalUx ? 'true' : 'false'}>
+              {navTabs.map((t) => (
                 <button
                   key={t}
                   type="button"
@@ -903,13 +922,14 @@ export default function SainaBusinessManager() {
                     brandName={business.name}
                     startOpen
                     coverAiEnabled={coverAiEnabled}
+                    finalUx={finalUx}
                     resumeDraftId={resumeDraftId}
                     onResumeConsumed={() => setResumeDraftId(null)}
                     onConversationDraftIndexed={() => {
                       if (selected) void loadSection(selected, 'drafts', { force: true });
                     }}
-                    onOpenLibrary={() => goToTab('İçerik Kütüphanesi')}
-                    onOpenKnowledgePool={() => goToTab('Bilgi Havuzu')}
+                    onOpenLibrary={finalUx ? undefined : () => goToTab('İçerik Kütüphanesi')}
+                    onOpenKnowledgePool={finalUx ? undefined : () => goToTab('Bilgi Havuzu')}
                     onSaveKnowledge={async (payload) => {
                       await api(`${base}/knowledge`, 'POST', {
                         title: payload.title,
@@ -1258,7 +1278,7 @@ export default function SainaBusinessManager() {
               )
               )}
 
-              {business && tab === 'Ayarlar' && (
+              {business && (tab === 'Ayarlar' || tab === 'Marka Profilim') && (
                 <section>
                   <h2 className="biz-section-title">Ayarlar</h2>
                   <p className="biz-section-lead">Marka kimliği ve yetkilendirme.</p>

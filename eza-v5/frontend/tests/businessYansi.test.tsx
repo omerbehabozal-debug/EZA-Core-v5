@@ -539,7 +539,7 @@ describe('Business management', () => {
     });
     render(<SainaBusinessManager />);
     expect(await screen.findByRole('heading', { name: 'Marka yetkisi yok' })).toBeVisible();
-    expect(screen.getByRole('heading', { name: "Markanızı BiligN'e ekleyin" })).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'Marka Oluştur' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Başvuruyu gönder' })).toBeVisible();
     expect(screen.queryByRole('link', { name: 'BiligN hesabımla devam et' })).not.toBeInTheDocument();
   });
@@ -553,7 +553,7 @@ describe('Business management', () => {
     });
     render(<SainaBusinessManager />);
     expect(await screen.findByRole('heading', { name: 'Marka yetkisi yok' })).toBeVisible();
-    expect(screen.getByRole('heading', { name: "Markanızı BiligN'e ekleyin" })).toBeVisible();
+    expect(screen.getByRole('heading', { name: 'Marka Oluştur' })).toBeVisible();
     expect(screen.getByRole('button', { name: 'Başvuruyu gönder' })).toBeVisible();
     // Optional Platform Yönetimi link may appear in account menu only after opening it —
     // primary CTA must not force /standalone/admin.

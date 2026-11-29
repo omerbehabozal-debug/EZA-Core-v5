@@ -8,6 +8,23 @@ import { fromArchivedMessages } from '@/lib/standaloneChatSession';
 import { parseBusinessMedia, parseBusinessMediaBlocks } from '@/lib/eza/mirror/journey/businessMedia';
 import { clearAllFrozenReplayProgressForTests } from '@/lib/eza/mirror/journey/frozenReplaySession';
 
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({ push: vi.fn(), replace: vi.fn(), back: vi.fn() }),
+}));
+
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({
+    isAuthenticated: false,
+    isAuthReady: true,
+    user: null,
+    token: null,
+  }),
+}));
+
+vi.mock('@/components/mirror-landing/YansiExperienceSession', () => ({
+  useYansiExperienceSession: () => null,
+}));
+
 const brand = '11111111-1111-4111-8111-111111111111';
 const image = '22222222-2222-4222-8222-222222222222';
 const video = '33333333-3333-4333-8333-333333333333';

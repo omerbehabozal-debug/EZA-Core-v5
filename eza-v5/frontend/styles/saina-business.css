@@ -2871,6 +2871,71 @@
   border: 1px solid var(--biz-border);
 }
 
+/* 08A.1 — fullscreen Deneyimle preview: cover is the background plane (parity with public) */
+.biz-conv-preview--fullscreen {
+  position: relative;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+}
+.biz-conv-preview-stack--fullscreen {
+  margin: 0;
+}
+.yansi-studio-experience-preview--fullscreen {
+  min-height: 100vh;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+  width: 100vw;
+  max-width: 100vw;
+  margin-left: calc(50% - 50vw);
+  position: relative;
+  overflow: hidden;
+}
+.yansi-studio-experience-preview--fullscreen .yansi-studio-preview-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+.yansi-studio-experience-preview--fullscreen .saina-main-body {
+  position: relative;
+  z-index: 1;
+}
+/* Editing chrome stays above the scene but does not cover the Q&A column. */
+.biz-conv-preview-tabs--overlay,
+.biz-actions--preview-overlay {
+  position: sticky;
+  z-index: 6;
+  top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+  padding: 0.65rem 0.85rem;
+  margin: 0 0 0.5rem;
+  background: color-mix(in srgb, var(--biz-surface, #111) 78%, transparent);
+  backdrop-filter: blur(8px);
+  border-radius: 0;
+  max-width: min(420px, 92vw);
+}
+.biz-actions--preview-overlay {
+  top: auto;
+  bottom: 0;
+  margin: 0.75rem 0 0;
+}
+@media (max-width: 899px) {
+  .yansi-studio-experience-preview--fullscreen {
+    min-height: 100dvh;
+    margin-left: 0;
+    width: 100%;
+  }
+  .biz-conv-preview-tabs--overlay,
+  .biz-actions--preview-overlay {
+    max-width: 100%;
+  }
+}
+
 .yansi-studio-experience-preview .yansi-studio-preview-scene {
   position: absolute;
   inset: 0;
