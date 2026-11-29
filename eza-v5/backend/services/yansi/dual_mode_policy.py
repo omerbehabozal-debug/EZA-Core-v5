@@ -21,13 +21,12 @@ from backend.core.schemas.yansi_v2_publication import (
     SUPPORTED_CONTRACT_VERSIONS,
 )
 
-# Live flexible grounded answers are intentionally off until a later stage.
+# Live flexible grounded answers stay off unless FLEXIBLE_LIVE_ANSWERS_ENABLED=true.
 # Brand verification revocation (documented, no auto-unpublish in 07I.5C):
 # previously sealed publications keep their sealed answerPolicy; live answers
 # still require a loadable verified publication context. Revocation does not
 # rewrite sealed hashes; new public brand publications remain blocked by the
 # existing verification authority. Automatic unpublishing is out of scope.
-FLEXIBLE_LIVE_ANSWERS_ENABLED = False
 
 WORKFLOW_BUSINESS = "business"
 WORKFLOW_CORPORATE = "corporate"
@@ -209,6 +208,14 @@ def resolve_sealed_answer_mode(
     return parsed.mode
 
 
+def __getattr__(name: str):
+    if name == "FLEXIBLE_LIVE_ANSWERS_ENABLED":
+        from backend.services.business_activation import flexible_live_answers_enabled
+
+        return flexible_live_answers_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def flexible_live_answers_allowed(
     mode: str | None,
     *,
@@ -222,6 +229,14 @@ def flexible_live_answers_allowed(
     """
     if mode != "flexible_grounded":
         return False
-    if FLEXIBLE_LIVE_ANSWERS_ENABLED:
-        return True
+    from backend.services.business_activation import (
+        ActivationConfigurationError,
+        flexible_live_answers_enabled,
+    )
+
+    try:
+        if flexible_live_answers_enabled():
+            return True
+    except ActivationConfigurationError:
+        return False
     return bool(allow_fixture)

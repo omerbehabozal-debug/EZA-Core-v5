@@ -43,8 +43,10 @@ from backend.services.yansi.continuation_v2 import (
 )
 from backend.services.yansi.public_read import PublicReadError, read_public_v2_publication
 
-# Activation isolation — production public answer path unchanged until flipped.
-YANSI_PERSONAL_CONTINUATION_PERSISTENCE_ENABLED = False
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    personal_continuation_persistence_enabled,
+)
 
 META_SCHEMA = "yansi-v2-personal-continuation-v1"
 THREAD_KIND = "yansi_v2_personal_continuation"
@@ -62,8 +64,18 @@ class PersonalContinuationError(ValueError):
         super().__init__(code)
 
 
+def __getattr__(name: str):
+    if name == "YANSI_PERSONAL_CONTINUATION_PERSISTENCE_ENABLED":
+        return personal_continuation_persistence_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def assert_persistence_enabled(*, allow_fixture: bool = False) -> None:
-    if YANSI_PERSONAL_CONTINUATION_PERSISTENCE_ENABLED or allow_fixture:
+    try:
+        enabled = personal_continuation_persistence_enabled()
+    except ActivationConfigurationError as exc:
+        raise PersonalContinuationError("invalid_activation_configuration", 503) from exc
+    if enabled or allow_fixture:
         return
     raise PersonalContinuationError("personal_continuation_persistence_disabled", 403)
 
@@ -71,7 +83,7 @@ def assert_persistence_enabled(*, allow_fixture: bool = False) -> None:
 def activation_isolation_snapshot() -> dict[str, Any]:
     return {
         "YANSI_PERSONAL_CONTINUATION_PERSISTENCE_ENABLED": (
-            YANSI_PERSONAL_CONTINUATION_PERSISTENCE_ENABLED
+            personal_continuation_persistence_enabled()
         ),
     }
 

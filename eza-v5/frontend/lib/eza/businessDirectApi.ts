@@ -59,11 +59,31 @@ async function businessDirectRequest<T>(
 export type BusinessDirectStatus = {
   simpleCreation: Record<string, unknown>;
   directPublicationEnabled: boolean;
+  businessPublicOnboardingEnabled?: boolean;
+  flexibleLiveAnswersEnabled?: boolean;
+  v21WriterActivationEnabled?: boolean;
+  finalUxBackendReady?: boolean;
+  activationConfigurationError?: string | null;
   confirmationKind: string;
+  localFixtureOverrideAuthorized?: boolean;
 };
 
+/** Public readiness probe — no auth (status is fail-closed diagnostics). */
 export async function fetchBusinessDirectStatus(): Promise<BusinessDirectStatus> {
-  return businessDirectRequest('/status');
+  let response: Response;
+  try {
+    response = await fetch(getApiUrl().replace(/\/$/, '') + '/api/business-direct/status', {
+      method: 'GET',
+      cache: 'no-store',
+    });
+  } catch {
+    throw new BusinessApiError(0, 'network_error');
+  }
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new BusinessApiError(response.status, data?.detail ?? null);
+  }
+  return response.json();
 }
 
 export type PrepareSourcesResult = {

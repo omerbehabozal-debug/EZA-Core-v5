@@ -24,8 +24,13 @@ from backend.services import business_onboarding as onboarding
 from backend.services import business_pdf_text as pdf_text
 from backend.services import business_simple_creation as simple
 from backend.services.business_yansi.service import fail
-from backend.services.yansi.dual_mode_policy import FLEXIBLE_LIVE_ANSWERS_ENABLED
-from backend.services.mirror_network import yansi_v2_contract as pub
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    business_final_ux_backend_ready,
+    business_public_onboarding_enabled,
+    flexible_live_answers_enabled,
+    v21_writer_activation_enabled,
+)
 
 router = APIRouter(
     prefix="/api/business-direct",
@@ -101,15 +106,29 @@ class DirectImagePublishBody(BaseModel):
 
 @router.get("/status")
 async def business_direct_status() -> dict[str, Any]:
+    try:
+        direct_on = direct.BUSINESS_DIRECT_PUBLICATION_ENABLED
+        onboarding_on = business_public_onboarding_enabled()
+        flexible_on = flexible_live_answers_enabled()
+        v21_on = v21_writer_activation_enabled()
+        final_ux_ready = business_final_ux_backend_ready()
+        config_error = None
+    except ActivationConfigurationError as exc:
+        direct_on = False
+        onboarding_on = False
+        flexible_on = False
+        v21_on = False
+        final_ux_ready = False
+        config_error = exc.flag_name
     return {
         "simpleCreation": simple.simple_creation_contract(),
-        "directPublicationEnabled": direct.BUSINESS_DIRECT_PUBLICATION_ENABLED,
-        "businessPublicOnboardingEnabled": onboarding.BUSINESS_PUBLIC_ONBOARDING_ENABLED,
+        "directPublicationEnabled": direct_on,
+        "businessPublicOnboardingEnabled": onboarding_on,
         "corporatePublicAuthEnabled": CORPORATE_PUBLIC_AUTH_ENABLED,
-        "flexibleLiveAnswersEnabled": FLEXIBLE_LIVE_ANSWERS_ENABLED,
-        "v21WriterActivationEnabled": bool(
-            getattr(pub, "V21_WRITER_ACTIVATION_ENABLED", False)
-        ),
+        "flexibleLiveAnswersEnabled": flexible_on,
+        "v21WriterActivationEnabled": v21_on,
+        "finalUxBackendReady": final_ux_ready,
+        "activationConfigurationError": config_error,
         "verificationLifecycle": direct.verification_lifecycle_notes(),
         "confirmationKind": direct.CREATOR_DIRECT_CONFIRMATION,
         "pdfExtraction": pdf_text.pdf_extraction_limits(),

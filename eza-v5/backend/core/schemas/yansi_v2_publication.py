@@ -333,5 +333,10 @@ WRITER_ASSET_AUTHORITY_RULE = (
     'authorized entity before persisting a V2 publication version.'
 )
 
-# Dual Mode v2.1 writers stay closed until a later stage explicitly enables them.
-V21_WRITER_ACTIVATION_ENABLED = False
+def __getattr__(name: str):
+    """Env-backed V2.1 writer gate (default False)."""
+    if name == "V21_WRITER_ACTIVATION_ENABLED":
+        from backend.services.business_activation import v21_writer_activation_enabled
+
+        return v21_writer_activation_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

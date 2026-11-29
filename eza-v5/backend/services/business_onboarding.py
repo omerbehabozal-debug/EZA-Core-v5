@@ -25,15 +25,27 @@ from backend.services.business_yansi.brand_publication_eligibility import (
 from backend.services.business_yansi.product_authorization import PRODUCT_BUSINESS
 from backend.services.business_yansi.service import actor, fail, uid
 
-# Public simplified Business onboarding stays closed until a later activation sprint.
-BUSINESS_PUBLIC_ONBOARDING_ENABLED = False
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    business_public_onboarding_enabled,
+)
 
 # Documented admission — same standards as Corporate; product_kind from realm.
 BUSINESS_ADMISSION_MODE = "controlled_admission"
 
 
+def __getattr__(name: str):
+    if name == "BUSINESS_PUBLIC_ONBOARDING_ENABLED":
+        return business_public_onboarding_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def assert_business_onboarding_enabled(*, allow_fixture: bool = False) -> None:
-    if BUSINESS_PUBLIC_ONBOARDING_ENABLED or allow_fixture:
+    try:
+        enabled = business_public_onboarding_enabled()
+    except ActivationConfigurationError:
+        fail("invalid_activation_configuration", 503)
+    if enabled or allow_fixture:
         return
     fail("business_onboarding_disabled", 403)
 

@@ -45,8 +45,11 @@ from backend.services.yansi import conversation_draft_v2 as drafts
 from backend.services.yansi.draft_policy_binding import (
     stale_binding_same_product,
 )
-from backend.services.yansi.dual_mode_policy import (
-    FLEXIBLE_LIVE_ANSWERS_ENABLED,
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    business_direct_publication_enabled,
+    flexible_live_answers_enabled,
+    v21_writer_activation_enabled,
 )
 from backend.services.yansi.publish_conversation_v2 import (
     ConversationPublishV2Error,
@@ -56,10 +59,6 @@ from backend.services.yansi.publish_image_v2 import (
     ImagePublishV2Error,
     publish_single_image_grounded_v2,
 )
-from backend.services.mirror_network import yansi_v2_contract as pub
-
-# Activation isolation — direct publication stays closed until a later sprint.
-BUSINESS_DIRECT_PUBLICATION_ENABLED = False
 
 CREATOR_DIRECT_CONFIRMATION = "creator_direct_confirmation"
 CONFIRMATION_KIND_CORPORATE_EDITORIAL = "corporate_editorial_approval"
@@ -74,19 +73,32 @@ class BusinessDirectPublishError(ValueError):
         super().__init__(code)
 
 
+def __getattr__(name: str):
+    """Env-backed activation constant (default False)."""
+    if name == "BUSINESS_DIRECT_PUBLICATION_ENABLED":
+        return business_direct_publication_enabled()
+    if name == "FLEXIBLE_LIVE_ANSWERS_ENABLED":
+        return flexible_live_answers_enabled()
+    if name == "V21_WRITER_ACTIVATION_ENABLED":
+        return v21_writer_activation_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def assert_direct_publication_enabled(*, allow_fixture: bool = False) -> None:
-    if BUSINESS_DIRECT_PUBLICATION_ENABLED or allow_fixture:
+    try:
+        enabled = business_direct_publication_enabled()
+    except ActivationConfigurationError:
+        fail("invalid_activation_configuration", 503)
+    if enabled or allow_fixture:
         return
     fail("business_direct_publication_disabled", 403)
 
 
 def activation_isolation_snapshot() -> dict[str, Any]:
     return {
-        "BUSINESS_DIRECT_PUBLICATION_ENABLED": BUSINESS_DIRECT_PUBLICATION_ENABLED,
-        "FLEXIBLE_LIVE_ANSWERS_ENABLED": FLEXIBLE_LIVE_ANSWERS_ENABLED,
-        "V21_WRITER_ACTIVATION_ENABLED": bool(
-            getattr(pub, "V21_WRITER_ACTIVATION_ENABLED", False)
-        ),
+        "BUSINESS_DIRECT_PUBLICATION_ENABLED": business_direct_publication_enabled(),
+        "FLEXIBLE_LIVE_ANSWERS_ENABLED": flexible_live_answers_enabled(),
+        "V21_WRITER_ACTIVATION_ENABLED": v21_writer_activation_enabled(),
         "PUBLIC_PUBLISH_REQUIRES_VERIFIED": PUBLIC_PUBLISH_REQUIRES_VERIFIED,
     }
 

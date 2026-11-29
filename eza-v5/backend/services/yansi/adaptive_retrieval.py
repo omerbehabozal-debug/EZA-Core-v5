@@ -19,7 +19,12 @@ from backend.services.business_yansi.retrieval import fold_turkish
 from backend.services.yansi.publication_context import GroundedPublicationContext
 
 # Activation isolation — production behavior unchanged until explicitly flipped.
-ADAPTIVE_RETRIEVAL_ENABLED = False
+def __getattr__(name: str):
+    if name == "ADAPTIVE_RETRIEVAL_ENABLED":
+        from backend.services.business_activation import adaptive_retrieval_enabled
+
+        return adaptive_retrieval_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 # --- Configurable thresholds (env-overridable; documented rationale below) ---
 #
@@ -100,8 +105,16 @@ class AdaptiveRetrievalPlan:
 
 
 def adaptive_retrieval_allowed(*, allow_fixture: bool = False) -> bool:
-    if ADAPTIVE_RETRIEVAL_ENABLED:
-        return True
+    from backend.services.business_activation import (
+        ActivationConfigurationError,
+        adaptive_retrieval_enabled,
+    )
+
+    try:
+        if adaptive_retrieval_enabled():
+            return True
+    except ActivationConfigurationError:
+        return False
     return bool(allow_fixture)
 
 

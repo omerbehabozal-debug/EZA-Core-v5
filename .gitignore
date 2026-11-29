@@ -97,3 +97,5 @@ eza-v5/backend/data/brand_assets/
 eza-v5/backend/tmp_*.py
 eza-v5/frontend/tmp/
 
+.vercel
+.env*

@@ -68,6 +68,8 @@ describe('08A Business final UX activation', () => {
     expect(previewSrc).toContain('yansi-studio-experience-preview--fullscreen');
     expect(gateSrc).toContain('Marka Oluştur');
     expect(resolveBusinessFinalUx(null)).toBe(false);
+    expect(resolveBusinessFinalUx(null, false)).toBe(false);
+    expect(resolveBusinessFinalUx(null, true)).toBe(false);
   });
 
   it('keeps personal continuation attribution component available', () => {

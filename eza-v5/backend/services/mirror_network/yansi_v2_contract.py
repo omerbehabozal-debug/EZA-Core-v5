@@ -25,13 +25,16 @@ from backend.core.schemas.yansi_v2_publication import (
     CONTRACT_VERSION,
     CONTRACT_VERSION_V21,
     SUPPORTED_CONTRACT_VERSIONS,
-    V21_WRITER_ACTIVATION_ENABLED,
     ContentManifest,
     FrozenConversationBlock,
     PublicationContractV2,
     PublicationContractV21,
     WRITER_ASSET_AUTHORITY_RULE,
     assert_no_private_keys,
+)
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    v21_writer_activation_enabled,
 )
 from backend.services.yansi.dual_mode_policy import (
     DualModePolicyError,
@@ -334,7 +337,11 @@ def build_contract_v21(
     allow_inactive_writer: bool = False,
 ) -> dict[str, Any]:
     """Assemble a sealed V2.1 envelope. Production writers stay gated off."""
-    if not V21_WRITER_ACTIVATION_ENABLED and not allow_inactive_writer:
+    try:
+        writer_on = v21_writer_activation_enabled()
+    except ActivationConfigurationError as exc:
+        raise YansiV2ContractError('invalid_activation_configuration') from exc
+    if not writer_on and not allow_inactive_writer:
         raise YansiV2ContractError('yansi_v2_writer_inactive')
     if not isinstance(publication_version, int) or isinstance(publication_version, bool):
         raise YansiV2ContractError('yansi_v2_invalid_policy')

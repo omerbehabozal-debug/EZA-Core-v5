@@ -35,8 +35,10 @@ from backend.services.business_yansi.tenant_capabilities import (
 from backend.services.yansi import ai_conversation_proposal_v2 as proposals
 from backend.services.yansi import conversation_draft_v2 as drafts
 
-# Public Business simple-creation routes stay closed until activation.
-BUSINESS_SIMPLE_CREATION_ENABLED = False
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    business_simple_creation_enabled,
+)
 
 # Bounded text intake (reuse Studio passage bounds: 8–4000 per line/block).
 MAX_SOURCE_CHARS = 50_000
@@ -45,8 +47,18 @@ MAX_PASSAGE_CHARS = 4000
 CREATOR_SOURCE_CATEGORY = "business_simple_source"
 
 
+def __getattr__(name: str):
+    if name == "BUSINESS_SIMPLE_CREATION_ENABLED":
+        return business_simple_creation_enabled()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def assert_simple_creation_enabled(*, allow_fixture: bool = False) -> None:
-    if BUSINESS_SIMPLE_CREATION_ENABLED or allow_fixture:
+    try:
+        enabled = business_simple_creation_enabled()
+    except ActivationConfigurationError:
+        fail("invalid_activation_configuration", 503)
+    if enabled or allow_fixture:
         return
     fail("business_simple_creation_disabled", 403)
 
@@ -340,8 +352,12 @@ async def apply_ai_proposal_to_simple_draft(
 
 
 def simple_creation_contract() -> dict[str, Any]:
+    try:
+        enabled = business_simple_creation_enabled()
+    except ActivationConfigurationError:
+        enabled = False
     return {
-        "enabled": BUSINESS_SIMPLE_CREATION_ENABLED,
+        "enabled": enabled,
         "flow": ["add_content", "ai_create_optional", "review_and_publish"],
         "knowledgePoolMandatory": False,
         "coverGeneration": "optional_explicit",

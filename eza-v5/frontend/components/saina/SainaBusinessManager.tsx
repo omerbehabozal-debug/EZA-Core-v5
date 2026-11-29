@@ -30,6 +30,7 @@ import {
   BUSINESS_FINAL_NAV,
   resolveBusinessFinalUx,
 } from '@/lib/eza/business/finalUx';
+import { fetchBusinessDirectStatus } from '@/lib/eza/businessDirectApi';
 
 const tabs = [
   'Genel Bakış',
@@ -160,7 +161,11 @@ export default function SainaBusinessManager() {
   const [brandLoading, setBrandLoading] = useState(false);
   const [sectionLoading, setSectionLoading] = useState<Partial<Record<SectionKey, boolean>>>({});
   const [loadedSections, setLoadedSections] = useState<Partial<Record<SectionKey, boolean>>>({});
-  const finalUx = resolveBusinessFinalUx(searchParams?.get('finalUx') ?? null);
+  const [finalUxBackendReady, setFinalUxBackendReady] = useState(false);
+  const finalUx = resolveBusinessFinalUx(
+    searchParams?.get('finalUx') ?? null,
+    finalUxBackendReady
+  );
   const navTabs = (finalUx ? BUSINESS_FINAL_NAV : tabs) as readonly string[];
   const [tab, setTab] = useState<string>('Genel Bakış');
   const [admin, setAdmin] = useState(false);
@@ -310,6 +315,21 @@ export default function SainaBusinessManager() {
     if (opened.members) jobs.push(loadSection(id, 'members', { force: true }));
     if (jobs.length) await Promise.all(jobs);
   }
+
+  useEffect(() => {
+    let active = true;
+    fetchBusinessDirectStatus()
+      .then((status) => {
+        if (!active) return;
+        setFinalUxBackendReady(Boolean(status.finalUxBackendReady));
+      })
+      .catch(() => {
+        if (active) setFinalUxBackendReady(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!isAuthReady) return;
