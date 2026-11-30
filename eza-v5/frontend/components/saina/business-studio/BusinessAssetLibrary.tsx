@@ -1136,10 +1136,9 @@ export default function BusinessAssetLibrary({
             </label>
           ) : null}
           {editing?.asset_type === 'video' && editing.locator_kind === 'https' ? (
-            <label>
-              HTTPS video adresi
-              <input name="locator" aria-label="Video adresi" type="url" inputMode="url" placeholder="https://" defaultValue={editing.locator || ''} required disabled={saving} />
-            </label>
+            <p className="biz-card-meta" data-testid="biz-external-https-video-disabled">
+              Harici HTTPS video ile yeni yayın beta kapsamında kapalı. Adres değiştirilemez; görsel yayın kullanın.
+            </p>
           ) : null}
           {editing?.asset_type === 'video' && editing.locator_kind === 'storage' ? (
             <p className="biz-card-meta">Yüklenen video kütüphanede duruyor.</p>

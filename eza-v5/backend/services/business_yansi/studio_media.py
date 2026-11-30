@@ -396,8 +396,12 @@ def _plan_uses_asset(plan, asset_id):
 
 async def sealed_content_uses_asset(db, business_id, asset_id):
     """True when a sealed draft or a publication still shows this asset."""
+    from sqlalchemy import String, cast, or_
+
     from backend.models.business_yansi import BusinessPublication
     from backend.models.business_yansi import BusinessYansiDraft
+    from backend.models.mirror_network import YansiPublicationVersionV2
+    from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
 
     token = str(asset_id)
     business = uid(business_id)
@@ -408,6 +412,35 @@ async def sealed_content_uses_asset(db, business_id, asset_id):
     published = await db.scalars(select(BusinessPublication.media_plan).where(BusinessPublication.business_id == business))
     for plan in published:
         if _plan_uses_asset(plan, token):
+            return True
+    # V2 sealed manifests — conversation drafts and standalone image pubs for this tenant.
+    draft_node_ids = list(
+        await db.scalars(
+            select(YansiV2ConversationDraft.published_node_id).where(
+                YansiV2ConversationDraft.business_id == business,
+                YansiV2ConversationDraft.published_node_id.is_not(None),
+            )
+        )
+    )
+    asset_token = str(asset_id).lower()
+    media_path_token = f"/api/business-yansi/public-media/{business}/"
+    clauses = [
+        cast(YansiPublicationVersionV2.content_manifest, String).ilike(
+            f"%{asset_token}%"
+        ),
+        cast(YansiPublicationVersionV2.content_manifest, String).ilike(
+            f"%{media_path_token}%"
+        ),
+    ]
+    if draft_node_ids:
+        clauses.append(YansiPublicationVersionV2.node_id.in_(draft_node_ids))
+    versions = (
+        await db.execute(
+            select(YansiPublicationVersionV2.content_manifest).where(or_(*clauses))
+        )
+    ).all()
+    for (manifest,) in versions:
+        if _manifest_pins_asset(manifest, asset_id):
             return True
     return False
 
@@ -628,13 +661,68 @@ def _manifest_pins_asset(manifest, asset_id: str) -> bool:
     return False
 
 
-async def live_v2_publication_asset(db, business_id, asset_id):
-    """Serve images pinned in a live public V2 publication (cover or turn media).
+async def _verified_publication_pins_asset(db, publication, *, business_id, asset_id) -> bool:
+    """True when the authoritative V2/V2.1 integrity verifier accepts this seal pin.
 
-    V2 publish seals ``contentPath`` under ``/public-media/...`` for brand library
-    images that are publishable without a Knowledge Asset Link. Knowledge-linked
-    media still go through ``live_public_asset`` first.
+    Reuses ``publication_integrity_projection`` / ``verify_contract_integrity`` —
+    does not invent a second seal algorithm. Raw manifest pins without verified
+    integrity never authorize.
     """
+    from backend.models.yansi_knowledge_bundle import YansiKnowledgeBundleVersion
+    from backend.services.mirror_network import yansi_v2_contract as pub
+    from backend.services.yansi.publication_context import (
+        PublicationContextError,
+        publication_integrity_projection,
+        sealed_contract_validate_payload,
+        verify_contract_integrity,
+    )
+
+    if not _manifest_pins_asset(publication.content_manifest, asset_id):
+        return False
+    # Standalone image pubs encode tenant in contentPath; conversation covers may
+    # omit path but are scoped via draft/node ownership by the caller.
+    manifest = publication.content_manifest or {}
+    path_token = f"/api/business-yansi/public-media/{uid(business_id)}/".lower()
+    for block in manifest.get("blocks") or []:
+        if not isinstance(block, dict) or block.get("type") != "image":
+            continue
+        if str(block.get("assetId") or "").lower() != str(asset_id).lower():
+            continue
+        path = str(block.get("contentPath") or "").lower()
+        if path and path_token not in path and not path.startswith(path_token):
+            # Foreign-tenant path must not authorize this business's media route.
+            if "/api/business-yansi/public-media/" in path:
+                return False
+
+    kb_hash = None
+    if publication.knowledge_bundle_version_id is not None:
+        bundle_version = await db.get(
+            YansiKnowledgeBundleVersion, publication.knowledge_bundle_version_id
+        )
+        if bundle_version is None or (bundle_version.status or "").lower() != "sealed":
+            return False
+        kb_hash = str(bundle_version.bundle_hash or "").lower() or None
+    try:
+        projection = publication_integrity_projection(
+            publication, knowledge_bundle_hash=kb_hash
+        )
+        verify_contract_integrity(projection, knowledge_bundle_hash=kb_hash)
+        pub.validate_contract(sealed_contract_validate_payload(projection))
+    except (PublicationContextError, pub.YansiV2ContractError):
+        return False
+    return True
+
+
+async def live_v2_publication_asset(db, business_id, asset_id):
+    """Serve images pinned in a verified public V2/V2.1 publication seal.
+
+    Authorization requires a verified sealed publication (manifest + contract
+    integrity) on a public node with ``published_at``, plus a live approved asset.
+    Draft ``cover_asset_id`` alone never authorizes. Standalone image publications
+    do not require a conversation-draft mapping.
+    """
+    from sqlalchemy import String, cast, or_
+
     from backend.models.mirror_network import MirrorNetworkNode, YansiPublicationVersionV2
     from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
     from backend.services.business_yansi.brand_assets import _active, _published_public
@@ -650,50 +738,55 @@ async def live_v2_publication_asset(db, business_id, asset_id):
     if not _active(profile) or not _active(organization):
         return None
 
-    # Fast path: conversation draft cover on a public node.
-    cover_hit = await db.scalar(
-        select(YansiV2ConversationDraft.id)
-        .join(
-            MirrorNetworkNode,
-            MirrorNetworkNode.id == YansiV2ConversationDraft.published_node_id,
-        )
-        .where(
-            YansiV2ConversationDraft.business_id == business,
-            YansiV2ConversationDraft.status == "published",
-            YansiV2ConversationDraft.cover_asset_id == asset.id,
-            MirrorNetworkNode.visibility == "public",
-        )
-        .limit(1)
-    )
-    if cover_hit is not None:
-        return asset
-
-    node_ids = list(
+    draft_node_ids = list(
         await db.scalars(
             select(YansiV2ConversationDraft.published_node_id).where(
                 YansiV2ConversationDraft.business_id == business,
                 YansiV2ConversationDraft.published_node_id.is_not(None),
+                YansiV2ConversationDraft.status == "published",
             )
         )
     )
-    if not node_ids:
-        return None
-    versions = (
+    asset_token = str(asset.id).lower()
+    media_path_token = f"/api/business-yansi/public-media/{business}/"
+    scope = [
+        cast(YansiPublicationVersionV2.content_manifest, String).ilike(
+            f"%{media_path_token}%"
+        )
+    ]
+    if draft_node_ids:
+        scope.append(YansiPublicationVersionV2.node_id.in_(draft_node_ids))
+
+    rows = (
         await db.execute(
-            select(YansiPublicationVersionV2.content_manifest)
+            select(YansiPublicationVersionV2, MirrorNetworkNode)
             .join(
                 MirrorNetworkNode,
                 MirrorNetworkNode.id == YansiPublicationVersionV2.node_id,
             )
             .where(
-                YansiPublicationVersionV2.node_id.in_(node_ids),
                 MirrorNetworkNode.visibility == "public",
+                MirrorNetworkNode.safety_status == "open",
+                # Public publication state: published_at set (null = never published).
+                MirrorNetworkNode.published_at.is_not(None),
+                cast(YansiPublicationVersionV2.content_manifest, String).ilike(
+                    f"%{asset_token}%"
+                ),
+                or_(*scope),
             )
         )
     ).all()
-    for (manifest,) in versions:
-        if _manifest_pins_asset(manifest, asset.id):
-            return asset
+    for publication, _node in rows:
+        if await _verified_publication_pins_asset(
+            db, publication, business_id=business, asset_id=asset.id
+        ):
+            # Re-check current asset authorization after seal verification.
+            fresh = await db.get(Asset, asset.id)
+            if fresh is None or not _published_public(fresh):
+                return None
+            if fresh.business_id != business:
+                return None
+            return fresh
     return None
 
 

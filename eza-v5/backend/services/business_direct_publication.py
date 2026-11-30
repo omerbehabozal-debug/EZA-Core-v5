@@ -47,10 +47,12 @@ from backend.services.yansi.draft_policy_binding import (
 )
 from backend.services.business_activation import (
     ActivationConfigurationError,
+    assert_business_final_ux_rollout_for_write,
     business_direct_publication_enabled,
     flexible_live_answers_enabled,
     v21_writer_activation_enabled,
 )
+from backend.services.yansi.product_publication_boundary import ADAPTER_BUSINESS_DIRECT
 from backend.services.yansi.publish_conversation_v2 import (
     ConversationPublishV2Error,
     publish_approved_conversation_v2,
@@ -58,6 +60,11 @@ from backend.services.yansi.publish_conversation_v2 import (
 from backend.services.yansi.publish_image_v2 import (
     ImagePublishV2Error,
     publish_single_image_grounded_v2,
+)
+from backend.services.yansi.publish_target import (
+    PublishTargetValidationError,
+    normalize_business_direct_request_publish_target,
+    validate_historical_request_publish_target,
 )
 
 CREATOR_DIRECT_CONFIRMATION = "creator_direct_confirmation"
@@ -168,19 +175,67 @@ def assert_not_corporate_editorial_satisfied(draft: YansiV2ConversationDraft) ->
         fail("creator_confirmation_required", 409)
 
 
+def _normalize_publish_target(
+    *,
+    slug: str | None,
+    node_id: str | None,
+    expected_current_version: int | None,
+) -> dict[str, Any]:
+    """Business-direct entry: canonical identity with DirectPublishBody slug max 64."""
+    try:
+        return normalize_business_direct_request_publish_target(
+            slug=slug,
+            node_id=node_id,
+            expected_current_version=expected_current_version,
+        )
+    except PublishTargetValidationError as exc:
+        fail(exc.code, 422)
+
+
 def direct_publish_request_digest(
     *,
     business_id,
     draft_id: str,
     content_digest: str,
     confirmation_kind: str,
+    slug: str | None = None,
+    node_id: str | None = None,
+    expected_current_version: int | None = None,
 ) -> str:
     """Operation identity for equivalent retries.
 
-    Keys on durable draft content — not optional slug/node routing hints —
-    so equivalent retries of the same draft seal replay; a different draft or
-    content under the same key is a controlled conflict.
+    Bind durable draft content plus normalized publication target / version
+    preconditions so a changed slug, node, or expected version under the same
+    key is a controlled conflict. A matching committed receipt may still replay.
     """
+    target = _normalize_publish_target(
+        slug=slug,
+        node_id=node_id,
+        expected_current_version=expected_current_version,
+    )
+    payload = {
+        "businessId": str(uid(business_id)).lower(),
+        "draftId": str(draft_id).lower(),
+        "contentDigest": content_digest,
+        "confirmationKind": confirmation_kind,
+        "publicationPath": "business_direct",
+        "slug": target["slug"],
+        "nodeId": target["nodeId"],
+        "expectedCurrentVersion": target["expectedCurrentVersion"],
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def direct_publish_request_digest_legacy(
+    *,
+    business_id,
+    draft_id: str,
+    content_digest: str,
+    confirmation_kind: str,
+) -> str:
+    """Pre-08A.8A digest (no target/version fields) for committed receipt compatibility."""
     payload = {
         "businessId": str(uid(business_id)).lower(),
         "draftId": str(draft_id).lower(),
@@ -191,6 +246,72 @@ def direct_publish_request_digest(
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _persisted_request_publish_target(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract complete original request target from authoritative receipt evidence.
+
+    Only ``result_payload.requestPublishTarget`` is accepted. Top-level publication
+    slug / version / nodeId are outcomes — never original request evidence.
+
+    Strict validation runs before normalization; coercion is not validation.
+    """
+    return validate_historical_request_publish_target(payload.get("requestPublishTarget"))
+
+
+def _legacy_receipt_request_equivalent(
+    receipt: ProvisioningReceipt,
+    *,
+    slug: str | None,
+    node_id: str | None,
+    expected_current_version: int | None,
+) -> bool:
+    """Affirmative equivalence from authoritative persisted receipt evidence only.
+
+    Legacy digests omit target/version fields. Replay is allowed only when the
+    receipt result_payload records a complete original requestPublishTarget and
+    the retry matches those values exactly.
+
+    Prefer controlled conflict over ambiguous historical replay. Do not infer
+    from publication outcomes or mutable draft/node state.
+    """
+    payload = receipt.result_payload if isinstance(receipt.result_payload, dict) else None
+    if not payload:
+        return False
+    persisted_target = _persisted_request_publish_target(payload)
+    if persisted_target is None:
+        return False
+    try:
+        request_target = normalize_business_direct_request_publish_target(
+            slug=slug,
+            node_id=node_id,
+            expected_current_version=expected_current_version,
+        )
+    except PublishTargetValidationError:
+        return False
+    return request_target == persisted_target
+
+
+def _receipt_allows_replay(
+    receipt: ProvisioningReceipt,
+    *,
+    request_digest: str,
+    legacy_digest: str,
+    slug: str | None,
+    node_id: str | None,
+    expected_current_version: int | None,
+) -> bool:
+    receipt_digest = str(receipt.request_digest or "")
+    if receipt_digest == request_digest:
+        return True
+    if receipt_digest == legacy_digest:
+        return _legacy_receipt_request_equivalent(
+            receipt,
+            slug=slug,
+            node_id=node_id,
+            expected_current_version=expected_current_version,
+        )
+    return False
 
 
 async def _load_direct_receipt(
@@ -283,6 +404,7 @@ async def _ensure_creator_confirmation(
             target="review",
             expected_revision=int(draft.revision),
             commit=False,
+            via_product_adapter=ADAPTER_BUSINESS_DIRECT,
         )
         await db.refresh(draft)
     if draft.status == "review":
@@ -295,6 +417,7 @@ async def _ensure_creator_confirmation(
             expected_revision=int(draft.revision),
             approval_note=CREATOR_DIRECT_CONFIRMATION,
             commit=False,
+            via_product_adapter=ADAPTER_BUSINESS_DIRECT,
         )
         await db.refresh(draft)
     elif draft.status == "approved":
@@ -380,9 +503,31 @@ async def publish_business_direct_conversation(
     gates = await assert_business_direct_publish_eligibility(
         db, business_id=business_id, actor_user_id=user.id
     )
+    try:
+        writer_on = v21_writer_activation_enabled()
+    except ActivationConfigurationError:
+        fail("invalid_activation_configuration", 503)
     brand = await db.get(BusinessProfile, uid(business_id))
     if brand is None:
         fail("business_not_found", 404)
+    assert_business_final_ux_rollout_for_write(brand)
+
+    # Business flexible publication must seal V2.1 — never silently fall back to legacy V2.
+    answer_policy = (gates.get("effectivePolicy") or {}).get("answerPolicy")
+    if not isinstance(answer_policy, dict):
+        fail("business_flexible_policy_required", 409)
+    if not writer_on and not allow_fixture:
+        fail("v21_writer_required_for_business_flexible", 403)
+
+    # Canonical target identity shared with publisher node resolution.
+    target = _normalize_publish_target(
+        slug=slug,
+        node_id=node_id,
+        expected_current_version=expected_current_version,
+    )
+    slug = target["slug"]
+    node_id = target["nodeId"]
+    expected_current_version = target["expectedCurrentVersion"]
 
     key: str | None = None
     if idempotency_key is not None:
@@ -397,15 +542,16 @@ async def publish_business_direct_conversation(
     except drafts.ConversationDraftV2Error as exc:
         fail(exc.code, 409 if exc.code != "draft_not_found" else 404)
 
-    # Stale revision without idempotency key remains fail-closed.
-    if (
-        expected_draft_revision is not None
-        and int(draft.revision) != int(expected_draft_revision)
-        and not key
-    ):
-        fail("revision_conflict", 409)
-
     request_digest = direct_publish_request_digest(
+        business_id=business_id,
+        draft_id=str(draft.id),
+        content_digest=str(draft.content_digest or ""),
+        confirmation_kind=CREATOR_DIRECT_CONFIRMATION,
+        slug=slug,
+        node_id=node_id,
+        expected_current_version=expected_current_version,
+    )
+    legacy_digest = direct_publish_request_digest_legacy(
         business_id=business_id,
         draft_id=str(draft.id),
         content_digest=str(draft.content_digest or ""),
@@ -417,13 +563,28 @@ async def publish_business_direct_conversation(
             db, principal_user_id=user.id, idempotency_key=key
         )
         if existing is not None:
-            if existing.request_digest != request_digest:
+            if not _receipt_allows_replay(
+                existing,
+                request_digest=request_digest,
+                legacy_digest=legacy_digest,
+                slug=slug,
+                node_id=node_id,
+                expected_current_version=expected_current_version,
+            ):
                 fail("direct_publish_idempotency_conflict", 409)
-            # Re-enforce live authorization / verification on replay.
+            # Matching committed receipt may replay without re-mutation.
             gates = await assert_business_direct_publish_eligibility(
                 db, business_id=business_id, actor_user_id=user.id
             )
+            assert_business_final_ux_rollout_for_write(brand)
             return _result_from_receipt(existing, gates=gates, idempotent=True)
+
+    # New direct conversation publishes must pin the expected draft revision.
+    # Committed equivalent receipt replay (above) is the only exception path.
+    if expected_draft_revision is None:
+        fail("expected_draft_revision_required", 422)
+    if int(draft.revision) != int(expected_draft_revision):
+        fail("revision_conflict", 409)
 
     if draft.status != "published":
         _assert_draft_policy_binding(draft, brand)
@@ -445,23 +606,35 @@ async def publish_business_direct_conversation(
         if confirmation_kind_of(draft) not in {None, CREATOR_DIRECT_CONFIRMATION}:
             fail("invalid_confirmation_kind", 409)
 
+    # Pass the validated post-confirmation revision under the same draft lock.
+    validated_revision = int(draft.revision)
+
     try:
         result = await publish_approved_conversation_v2(
             db,
             business_id=str(uid(business_id)),
             actor_user_id=str(user.id),
             draft_id=str(draft.id),
-            expected_draft_revision=int(draft.revision),
+            expected_draft_revision=validated_revision,
             slug=slug,
             node_id=node_id,
             expected_current_version=expected_current_version,
             idempotency_key=key,
             commit=False,
+            seal_answer_policy=answer_policy,
+            allow_inactive_v21_writer=bool(allow_fixture and not writer_on),
+            via_product_adapter=ADAPTER_BUSINESS_DIRECT,
         )
     except ConversationPublishV2Error as exc:
         await db.rollback()
         fail(exc.code, 409)
 
+    sealed_policy = result.get("answerPolicy") or answer_policy
+    sealed_mode = (
+        (sealed_policy or {}).get("mode")
+        if isinstance(sealed_policy, dict)
+        else None
+    ) or result.get("answerPolicyMode")
     confirmed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     enriched = {
         **result,
@@ -471,8 +644,14 @@ async def publish_business_direct_conversation(
         "confirmationSemantics": confirmation_semantics(draft),
         "confirmedBy": str(user.id).lower(),
         "confirmedAt": confirmed_at,
-        "answerPolicyMode": "flexible_grounded",
+        "answerPolicyMode": sealed_mode,
         "publicationWorkflow": "direct",
+        "expectedCurrentVersion": expected_current_version,
+        "requestPublishTarget": {
+            "slug": slug,
+            "nodeId": node_id,
+            "expectedCurrentVersion": expected_current_version,
+        },
         "gates": gates,
         "activation": activation_isolation_snapshot(),
     }
@@ -502,7 +681,14 @@ async def publish_business_direct_conversation(
             )
             if raced is None:
                 fail("direct_publish_idempotency_conflict", 409)
-            if raced.request_digest != request_digest:
+            if not _receipt_allows_replay(
+                raced,
+                request_digest=request_digest,
+                legacy_digest=legacy_digest,
+                slug=slug,
+                node_id=node_id,
+                expected_current_version=expected_current_version,
+            ):
                 fail("direct_publish_idempotency_conflict", 409)
             gates = await assert_business_direct_publish_eligibility(
                 db, business_id=business_id, actor_user_id=user.id
@@ -541,6 +727,10 @@ async def publish_business_direct_image(
     gates = await assert_business_direct_publish_eligibility(
         db, business_id=business_id, actor_user_id=user.id
     )
+    brand = await db.get(BusinessProfile, uid(business_id))
+    if brand is None:
+        fail("business_not_found", 404)
+    assert_business_final_ux_rollout_for_write(brand)
     try:
         result = await publish_single_image_grounded_v2(
             db,
@@ -558,6 +748,7 @@ async def publish_business_direct_image(
             idempotency_key=idempotency_key,
             approval_note=CREATOR_DIRECT_CONFIRMATION,
             commit=True,
+            via_product_adapter=ADAPTER_BUSINESS_DIRECT,
         )
     except ImagePublishV2Error as exc:
         fail(exc.code, 409)

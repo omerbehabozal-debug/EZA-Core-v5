@@ -28,6 +28,7 @@ import { useSearchParams } from 'next/navigation';
 import { buildProfileAvatarDisplaySrc } from '@/lib/eza/profile/avatarDisplayUrl';
 import {
   BUSINESS_FINAL_NAV,
+  coerceBusinessNavTab,
   resolveBusinessFinalUx,
 } from '@/lib/eza/business/finalUx';
 import { fetchBusinessDirectStatus } from '@/lib/eza/businessDirectApi';
@@ -162,9 +163,14 @@ export default function SainaBusinessManager() {
   const [sectionLoading, setSectionLoading] = useState<Partial<Record<SectionKey, boolean>>>({});
   const [loadedSections, setLoadedSections] = useState<Partial<Record<SectionKey, boolean>>>({});
   const [finalUxBackendReady, setFinalUxBackendReady] = useState(false);
+  const selectedBusinessFinalUxEligible = Boolean(
+    business?.businessFinalUxEligible ??
+      items.find((row) => row.id === selected)?.businessFinalUxEligible
+  );
   const finalUx = resolveBusinessFinalUx(
     searchParams?.get('finalUx') ?? null,
-    finalUxBackendReady
+    finalUxBackendReady,
+    selectedBusinessFinalUxEligible
   );
   const navTabs = (finalUx ? BUSINESS_FINAL_NAV : tabs) as readonly string[];
   const [tab, setTab] = useState<string>('Genel Bakış');
@@ -321,7 +327,13 @@ export default function SainaBusinessManager() {
     fetchBusinessDirectStatus()
       .then((status) => {
         if (!active) return;
-        setFinalUxBackendReady(Boolean(status.finalUxBackendReady));
+        // Prefer explicit finalUxBackendReady; older/local status payloads may omit it
+        // while still advertising localFixtureOverrideAuthorized.
+        const ready =
+          typeof status.finalUxBackendReady === 'boolean'
+            ? status.finalUxBackendReady
+            : Boolean(status.localFixtureOverrideAuthorized);
+        setFinalUxBackendReady(ready);
       })
       .catch(() => {
         if (active) setFinalUxBackendReady(false);
@@ -330,6 +342,13 @@ export default function SainaBusinessManager() {
       active = false;
     };
   }, []);
+
+  // When backend readiness or tenant eligibility flips async, keep `tab` inside navTabs
+  // so the workspace never points at a removed / blank section.
+  useEffect(() => {
+    const next = coerceBusinessNavTab(tab, finalUx);
+    if (next !== tab) setTab(next);
+  }, [finalUx, tab]);
 
   useEffect(() => {
     if (!isAuthReady) return;
@@ -416,7 +435,7 @@ export default function SainaBusinessManager() {
     setLogoFile(null);
     setLogoPreview(null);
     setEditDraft(null);
-    setTab(finalUx ? 'Yansılarım' : 'Genel Bakış');
+    setTab(coerceBusinessNavTab(finalUx ? 'Yansılarım' : 'Genel Bakış', finalUx));
     if (!selected) {
       setBrandLoading(false);
       return;

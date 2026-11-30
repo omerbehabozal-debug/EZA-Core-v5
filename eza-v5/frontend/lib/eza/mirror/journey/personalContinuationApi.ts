@@ -1,6 +1,7 @@
 /**
  * 07J — authenticated personal Yansı V2 continuation persistence client.
- * Falls back gracefully when persistence activation is off (403).
+ * Ephemeral fallback only when the server affirmatively reports the canonical
+ * persistence-disabled code — never from bare HTTP 403 / auth / network noise.
  */
 
 import { buildApiUrl } from '@/lib/apiUrl';
@@ -10,17 +11,44 @@ import {
   type YansiV2AnswerResult,
 } from '@/lib/eza/mirror/journey/answerYansiV2Public';
 
+/** Canonical backend activation-off code (see personal_continuation.require_persistence). */
+export const PERSONAL_CONTINUATION_PERSISTENCE_DISABLED =
+  'personal_continuation_persistence_disabled';
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function errorCode(data: unknown, fallback: string): string {
-  if (!isRecord(data)) return fallback;
+/**
+ * Permissive extractor for controlled error *messages* only.
+ * Must never authorize persistence-disabled ephemeral fallback.
+ */
+function extractErrorCode(data: unknown): string | null {
+  if (!isRecord(data)) return null;
   const detail = data.detail;
-  if (isRecord(detail) && typeof detail.code === 'string') return detail.code;
-  if (typeof detail === 'string') return detail;
-  if (typeof data.code === 'string') return data.code;
-  return fallback;
+  if (isRecord(detail) && typeof detail.code === 'string' && detail.code.trim()) {
+    return detail.code.trim();
+  }
+  if (typeof detail === 'string' && detail.trim()) return detail.trim();
+  if (typeof data.code === 'string' && data.code.trim()) return data.code.trim();
+  return null;
+}
+
+function errorCode(data: unknown, fallback: string): string {
+  return extractErrorCode(data) || fallback;
+}
+
+/**
+ * Strict persistence-disabled authorization (backend `_map_personal_errors`):
+ * HTTP 403 + non-array JSON object body + nested object detail.code exact match.
+ * No trim / case / coerce; top-level code and string detail never authorize fallback.
+ */
+function isPersistenceDisabledResponse(status: number, data: unknown): boolean {
+  if (status !== 403) return false;
+  if (!isRecord(data)) return false;
+  const detail = data.detail;
+  if (!isRecord(detail)) return false;
+  return detail.code === PERSONAL_CONTINUATION_PERSISTENCE_DISABLED;
 }
 
 function authHeaders(): HeadersInit {
@@ -38,6 +66,19 @@ export type PersonalContinuationLivePair = {
   question: string;
   answer: string;
   includeInProviderHistory: boolean;
+  clientUserMessageId?: string;
+  clientAssistantMessageId?: string;
+  clientOperationId?: string;
+};
+
+/** Unresolved server-owned operation identity for retry / refresh restore. */
+export type PersonalContinuationUnresolvedPending = {
+  question: string;
+  clientUserMessageId: string;
+  clientAssistantMessageId: string;
+  clientOperationId: string;
+  executionState: 'pending' | 'uncertain';
+  dispatchBoundary: boolean;
 };
 
 export type PersonalContinuationResumeOk = {
@@ -45,6 +86,12 @@ export type PersonalContinuationResumeOk = {
   conversationId: string;
   publicationVersion: number;
   pairs: PersonalContinuationLivePair[];
+  unresolvedPending: PersonalContinuationUnresolvedPending | null;
+  /**
+   * Terminal operation ids (completed / failed / uncertain) for retiring
+   * matching local retry identities without dropping unrelated drafts.
+   */
+  terminalOperationIds: string[];
   disabled: false;
 };
 
@@ -77,7 +124,12 @@ export async function resumePersonalContinuation(input: {
     return { ok: false, disabled: false, code: 'invalid_request', message: 'Geçersiz istek.' };
   }
   if (!getToken()) {
-    return { ok: false, disabled: true, code: 'unauthenticated' };
+    return {
+      ok: false,
+      disabled: false,
+      code: 'unauthenticated',
+      message: 'Oturum gerekli.',
+    };
   }
 
   const resumeUrl = buildApiUrl(
@@ -96,9 +148,12 @@ export async function resumePersonalContinuation(input: {
     } catch {
       resumeData = null;
     }
-    if (resumeRes.status === 403) {
-      const code = errorCode(resumeData, 'personal_continuation_persistence_disabled');
-      return { ok: false, disabled: true, code };
+    if (isPersistenceDisabledResponse(resumeRes.status, resumeData)) {
+      return {
+        ok: false,
+        disabled: true,
+        code: PERSONAL_CONTINUATION_PERSISTENCE_DISABLED,
+      };
     }
     if (!resumeRes.ok || !isRecord(resumeData)) {
       return {
@@ -133,11 +188,11 @@ export async function resumePersonalContinuation(input: {
     } catch {
       histData = null;
     }
-    if (histRes.status === 403) {
+    if (isPersistenceDisabledResponse(histRes.status, histData)) {
       return {
         ok: false,
         disabled: true,
-        code: errorCode(histData, 'personal_continuation_persistence_disabled'),
+        code: PERSONAL_CONTINUATION_PERSISTENCE_DISABLED,
       };
     }
     if (!histRes.ok || !isRecord(histData)) {
@@ -151,6 +206,8 @@ export async function resumePersonalContinuation(input: {
 
     const messages = Array.isArray(histData.messages) ? histData.messages : [];
     const pairs: PersonalContinuationLivePair[] = [];
+    const terminalOperationIds: string[] = [];
+    let unresolvedPending: PersonalContinuationUnresolvedPending | null = null;
     for (let i = 0; i < messages.length - 1; ) {
       const user = messages[i];
       const asst = messages[i + 1];
@@ -161,23 +218,69 @@ export async function resumePersonalContinuation(input: {
       const q = typeof user.content === 'string' ? user.content.trim() : '';
       const a = typeof asst.content === 'string' ? asst.content.trim() : '';
       const execState = typeof asst.executionState === 'string' ? asst.executionState : '';
-      if (
-        !q ||
-        !a ||
-        execState === 'failed' ||
-        execState === 'pending' ||
-        execState === 'uncertain'
-      ) {
+      const userMid =
+        typeof user.clientMessageId === 'string' ? user.clientMessageId : '';
+      const asstMid =
+        typeof asst.clientMessageId === 'string' ? asst.clientMessageId : '';
+      const opId =
+        typeof asst.operationId === 'string'
+          ? asst.operationId
+          : isRecord(asst.identity) && typeof asst.identity.operationId === 'string'
+            ? asst.identity.operationId
+            : '';
+      if (execState === 'pending' || execState === 'uncertain') {
+        if (q && userMid && asstMid && opId) {
+          unresolvedPending = {
+            question: q,
+            clientUserMessageId: userMid,
+            clientAssistantMessageId: asstMid,
+            clientOperationId: opId,
+            executionState: execState,
+            dispatchBoundary: Boolean(asst.dispatchBoundary),
+          };
+        }
+        // Uncertain is terminal for display: surface the server text without retry ids.
+        if (execState === 'uncertain') {
+          if (opId) terminalOperationIds.push(opId);
+          if (q && a) {
+            pairs.push({
+              id: `v2-persisted:${conversationId}:${asstMid || i}`,
+              question: q,
+              answer: a,
+              includeInProviderHistory: false,
+              clientOperationId: opId || undefined,
+            });
+          }
+        }
+        i += 2;
+        continue;
+      }
+      if (execState === 'failed') {
+        if (opId) terminalOperationIds.push(opId);
+        i += 2;
+        continue;
+      }
+      if (!q || !a) {
         i += 2;
         continue;
       }
       const answerStatus =
         typeof asst.answerStatus === 'string' ? asst.answerStatus : 'answered';
+      const completedOp =
+        typeof asst.operationId === 'string'
+          ? asst.operationId
+          : isRecord(asst.identity) && typeof asst.identity.operationId === 'string'
+            ? asst.identity.operationId
+            : '';
+      if (completedOp) terminalOperationIds.push(completedOp);
       pairs.push({
         id: `v2-persisted:${conversationId}:${typeof asst.clientMessageId === 'string' ? asst.clientMessageId : i}`,
         question: q,
         answer: a,
         includeInProviderHistory: answerStatus === 'answered',
+        clientUserMessageId: userMid || undefined,
+        clientAssistantMessageId: asstMid || undefined,
+        clientOperationId: completedOp || undefined,
       });
       i += 2;
     }
@@ -187,6 +290,8 @@ export async function resumePersonalContinuation(input: {
       conversationId,
       publicationVersion,
       pairs,
+      unresolvedPending,
+      terminalOperationIds,
       disabled: false,
     };
   } catch {
@@ -199,6 +304,22 @@ export async function resumePersonalContinuation(input: {
   }
 }
 
+export type PersonalContinuationAnswerPending = {
+  ok: false;
+  pending: true;
+  executionState: 'pending';
+  code: 'execution_pending';
+  message: string;
+};
+
+export type PersonalContinuationAnswerUncertain = {
+  ok: false;
+  uncertain: true;
+  executionState: 'uncertain';
+  code: 'provider_uncertain';
+  message: string;
+};
+
 /** Persist + answer when auth + activation allow; otherwise signal disabled. */
 export async function answerPersonalContinuation(input: {
   slug: string;
@@ -206,11 +327,30 @@ export async function answerPersonalContinuation(input: {
   question: string;
   clientUserMessageId: string;
   clientAssistantMessageId: string;
-}): Promise<YansiV2AnswerResult | { ok: false; disabled: true; code: string }> {
+  clientOperationId?: string;
+}): Promise<
+  | YansiV2AnswerResult
+  | { ok: false; disabled: true; code: string }
+  | PersonalContinuationAnswerPending
+  | PersonalContinuationAnswerUncertain
+> {
   const slug = (input.slug || '').trim().toLowerCase();
   const question = (input.question || '').trim();
-  if (!slug || !question || !getToken()) {
-    return { ok: false, disabled: true, code: 'unauthenticated' };
+  if (!slug || !question) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'Geçersiz istek.',
+    };
+  }
+  if (!getToken()) {
+    return {
+      ok: false,
+      code: 'unauthenticated',
+      status: 401,
+      message: 'Oturum gerekli.',
+    };
   }
 
   const url = buildApiUrl(
@@ -226,6 +366,9 @@ export async function answerPersonalContinuation(input: {
         question,
         clientUserMessageId: input.clientUserMessageId,
         clientAssistantMessageId: input.clientAssistantMessageId,
+        ...(input.clientOperationId
+          ? { clientOperationId: input.clientOperationId }
+          : {}),
       }),
     });
     let data: unknown = null;
@@ -234,11 +377,11 @@ export async function answerPersonalContinuation(input: {
     } catch {
       data = null;
     }
-    if (response.status === 403) {
+    if (isPersistenceDisabledResponse(response.status, data)) {
       return {
         ok: false,
         disabled: true,
-        code: errorCode(data, 'personal_continuation_persistence_disabled'),
+        code: PERSONAL_CONTINUATION_PERSISTENCE_DISABLED,
       };
     }
     if (!response.ok) {
@@ -247,6 +390,46 @@ export async function answerPersonalContinuation(input: {
         code: errorCode(data, `http_${response.status}`),
         status: response.status,
         message: 'Yanıt alınamadı. Yeniden deneyebilirsin.',
+      };
+    }
+    const execState =
+      isRecord(data) && typeof data.executionState === 'string'
+        ? data.executionState
+        : '';
+    if (execState === 'pending') {
+      const answer = isRecord(data) && isRecord(data.answer) ? data.answer : null;
+      const msg =
+        (answer &&
+          (typeof answer.assistantAnswer === 'string'
+            ? answer.assistantAnswer
+            : typeof answer.assistant_answer === 'string'
+              ? answer.assistant_answer
+              : '')) ||
+        'Yanıt hazırlanıyor…';
+      return {
+        ok: false,
+        pending: true,
+        executionState: 'pending',
+        code: 'execution_pending',
+        message: msg,
+      };
+    }
+    if (execState === 'uncertain') {
+      const answer = isRecord(data) && isRecord(data.answer) ? data.answer : null;
+      const msg =
+        (answer &&
+          (typeof answer.assistantAnswer === 'string'
+            ? answer.assistantAnswer
+            : typeof answer.assistant_answer === 'string'
+              ? answer.assistant_answer
+              : '')) ||
+        'Yanıt belirsiz kaldı.';
+      return {
+        ok: false,
+        uncertain: true,
+        executionState: 'uncertain',
+        code: 'provider_uncertain',
+        message: msg,
       };
     }
     // Normalize nested answer envelope to public parse shape.

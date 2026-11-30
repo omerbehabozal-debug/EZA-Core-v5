@@ -585,7 +585,9 @@ async def append_standalone_message(
     user_id: UUID,
     conversation_id: UUID,
     body: StandaloneConversationMessageCreate,
+    commit: bool = True,
 ) -> StandaloneConversationMessageDTO:
+    """Append one message. ``commit=False`` flushes only for caller-owned transactions."""
     if body.role not in MESSAGE_ROLES:
         raise HTTPException(status_code=422, detail="invalid_message_role")
 
@@ -604,9 +606,12 @@ async def append_standalone_message(
                 conversation_id=conversation_id,
                 body=body,
                 client_message_id=client_message_id,
+                commit=commit,
             )
         except IntegrityError:
             await db.rollback()
+            if not commit:
+                raise
             dup_retry = await db.execute(
                 select(StandaloneConversationMessage).where(
                     StandaloneConversationMessage.conversation_id == conversation_id,
@@ -628,6 +633,7 @@ async def _append_standalone_message_once(
     conversation_id: UUID,
     body: StandaloneConversationMessageCreate,
     client_message_id: str,
+    commit: bool = True,
 ) -> StandaloneConversationMessageDTO:
     conv = await _get_owned_conversation(
         db,
@@ -687,6 +693,9 @@ async def _append_standalone_message_once(
     )
 
     db.add(row)
+    if not commit:
+        await db.flush()
+        return _message_to_dto(row)
     try:
         await db.commit()
     except IntegrityError:

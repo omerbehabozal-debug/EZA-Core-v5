@@ -242,8 +242,10 @@ export default function YansiStudioDraftPreview({
         businessId,
         brandName,
         sceneImageUrl: coverUrl,
+        turnMediaSrcs: mediaSrcByIndex,
+        turnMediaAssetIds: ids,
       }),
-    [preview, businessId, brandName, coverUrl],
+    [preview, businessId, brandName, coverUrl, mediaSrcByIndex, ids],
   );
 
   const sources = (

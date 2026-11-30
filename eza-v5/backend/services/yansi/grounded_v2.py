@@ -359,20 +359,133 @@ async def _answer_grounded_package(question, package, product_context, provider)
     return produced
 
 
+def _new_budget_acc():
+    """Accumulator for one logical question's provider usage (single reservation)."""
+    return {
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "embedding_tokens": None,
+        "embed_dispatched": False,
+        "embed_usage_unknown": False,
+        "chat_uncertain": False,
+        "any_chat_dispatched": False,
+        "held": None,
+    }
+
+
+def _acc_chat(acc: dict, outcome: str, prompt_tokens, completion_tokens) -> None:
+    acc["any_chat_dispatched"] = True
+    if outcome == "uncertain":
+        acc["chat_uncertain"] = True
+    elif (
+        outcome == "settled"
+        and isinstance(prompt_tokens, int)
+        and isinstance(completion_tokens, int)
+    ):
+        acc["prompt_tokens"] += prompt_tokens
+        acc["completion_tokens"] += completion_tokens
+
+
+def _acc_embed(acc: dict, tokens) -> None:
+    acc["embed_dispatched"] = True
+    if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens >= 0:
+        acc["embedding_tokens"] = tokens
+    else:
+        acc["embed_usage_unknown"] = True
+
+
+async def _finalize_budget_acc(acc: dict) -> None:
+    """Settle the held lease once for the whole logical question."""
+    reservation = acc.get("held")
+    if reservation is None:
+        return
+    acc["held"] = None
+    from backend.services.yansi.live_answer_budget import settle_live_answer
+
+    if acc.get("chat_uncertain") or acc.get("embed_usage_unknown"):
+        await settle_live_answer(reservation, outcome="uncertain")
+        return
+
+    embed = acc.get("embedding_tokens")
+    prompt = int(acc.get("prompt_tokens") or 0)
+    completion = int(acc.get("completion_tokens") or 0)
+    has_known_embed = isinstance(embed, int)
+    has_known_chat = prompt > 0 or completion > 0
+
+    if has_known_embed or has_known_chat:
+        kwargs: dict[str, int] = {}
+        if has_known_embed:
+            kwargs["embedding_tokens"] = embed
+        if has_known_chat:
+            kwargs["prompt_tokens"] = prompt
+            kwargs["completion_tokens"] = completion
+        await settle_live_answer(reservation, outcome="settled", **kwargs)
+        return
+
+    if acc.get("embed_dispatched") or acc.get("any_chat_dispatched"):
+        # Provider ran but usage was not recorded → conservative.
+        await settle_live_answer(reservation, outcome="uncertain")
+        return
+
+    await settle_live_answer(reservation, outcome="release")
+
+
+async def _release_unused_held(
+    held_reservation,
+    *,
+    embedding_tokens: int | None = None,
+    budget_acc: dict | None = None,
+) -> None:
+    """Park unused held lease onto the accumulator for one final settle."""
+    if held_reservation is None:
+        return
+    if budget_acc is not None:
+        budget_acc["held"] = held_reservation
+        if isinstance(embedding_tokens, int):
+            if not budget_acc.get("embed_dispatched"):
+                _acc_embed(budget_acc, embedding_tokens)
+        return
+    from backend.services.yansi.live_answer_budget import settle_live_answer
+
+    if isinstance(embedding_tokens, int) and embedding_tokens >= 0:
+        await settle_live_answer(
+            held_reservation,
+            outcome="settled",
+            embedding_tokens=embedding_tokens,
+        )
+        return
+    await settle_live_answer(held_reservation, outcome="release")
+
+
 async def _flexible_budget_wrappers(
     *,
     business_id: str,
     budget_user_id: str | None,
     budget_ip_hash: str | None,
+    held_reservation=None,
+    embedding_tokens: int | None = None,
+    budget_acc: dict | None = None,
 ):
+    """Budget hooks for flexible generation.
+
+    When ``held_reservation`` / ``budget_acc`` is set, reuse that single lease and
+    defer final settlement until the logical question finishes.
+    """
     from backend.services.yansi.live_answer_budget import (
         LiveAnswerBudgetError,
         classify_provider_settlement,
         reserve_live_answer,
-        settle_live_answer,
     )
 
+    acc = budget_acc if budget_acc is not None else _new_budget_acc()
+    if held_reservation is not None and acc.get("held") is None:
+        acc["held"] = held_reservation
+
     async def reserve():
+        if acc.get("held") is not None:
+            reservation = acc["held"]
+            acc["held"] = None
+            return reservation
         return await reserve_live_answer(
             business_id=business_id,
             user_id=budget_user_id,
@@ -382,12 +495,9 @@ async def _flexible_budget_wrappers(
     async def settle(reservation, *, error, generated):
         marker = error if error is not None else generated
         outcome, prompt_tokens, completion_tokens = classify_provider_settlement(marker)
-        await settle_live_answer(
-            reservation,
-            outcome=outcome,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-        )
+        _acc_chat(acc, outcome, prompt_tokens, completion_tokens)
+        # Keep lease open for combined settle of the logical question.
+        acc["held"] = reservation
 
     return reserve, settle, LiveAnswerBudgetError
 
@@ -406,6 +516,8 @@ async def _flexible_without_package(
     retrieval_mode: str,
     publication,
     package_status: str | None = None,
+    held_live_answer_reservation=None,
+    budget_acc: dict | None = None,
 ):
     """Flexible path when sealed retrieval yields no usable brand package."""
     from backend.services.yansi.flexible_answers import (
@@ -418,6 +530,8 @@ async def _flexible_without_package(
     intent = classify_flexible_intent(question)
     segments = []
     answer_calls = 0
+    held = held_live_answer_reservation
+    acc = budget_acc if budget_acc is not None else _new_budget_acc()
 
     if intent["intent"] == "brand_specific":
         segments.append(missing_brand_segment(intent.get("topic")))
@@ -428,7 +542,13 @@ async def _flexible_without_package(
                 business_id=business_id,
                 budget_user_id=budget_user_id,
                 budget_ip_hash=budget_ip_hash,
+                held_reservation=held,
+                embedding_tokens=embedding_tokens
+                if isinstance(embedding_tokens, int)
+                else None,
+                budget_acc=acc,
             )
+            held = None
             try:
                 if enforce_live_answer_budget:
                     seg, err = await generate_general_ai_segment(
@@ -465,6 +585,15 @@ async def _flexible_without_package(
                     publication=publication,
                     usage=_usage(embedding_calls, embedding_tokens, 0, None),
                 )
+        else:
+            await _release_unused_held(
+                held,
+                embedding_tokens=embedding_tokens
+                if isinstance(embedding_tokens, int)
+                else None,
+                budget_acc=acc,
+            )
+            held = None
         return flexible_result(
             status="answered",
             segments=segments,
@@ -482,6 +611,13 @@ async def _flexible_without_package(
 
     # General knowledge question — no brand evidence required.
     if provider is None:
+        await _release_unused_held(
+            held,
+            embedding_tokens=embedding_tokens
+            if isinstance(embedding_tokens, int)
+            else None,
+            budget_acc=acc,
+        )
         return flexible_result(
             status="no_information",
             segments=[missing_brand_segment(None)],
@@ -495,7 +631,13 @@ async def _flexible_without_package(
         business_id=business_id,
         budget_user_id=budget_user_id,
         budget_ip_hash=budget_ip_hash,
+        held_reservation=held,
+        embedding_tokens=embedding_tokens
+        if isinstance(embedding_tokens, int)
+        else None,
+        budget_acc=acc,
     )
+    held = None
     try:
         seg, err = await generate_general_ai_segment(
             question=question,
@@ -568,6 +710,8 @@ async def _finalize_flexible_with_package(
     publication,
     produced_usage,
     product_context=None,
+    held_live_answer_reservation=None,
+    budget_acc: dict | None = None,
 ):
     """Assemble flexible segments after the shared evidence-bound package answer."""
     from backend.services.yansi.flexible_answers import (
@@ -582,6 +726,8 @@ async def _finalize_flexible_with_package(
 
     intent = classify_flexible_intent(question)
     segments: list[dict[str, Any]] = []
+    held = held_live_answer_reservation
+    acc = budget_acc if budget_acc is not None else _new_budget_acc()
     brand_answered = produced.get("status") == "answered" and bool(
         (produced.get("answer") or "").strip()
     ) and produced.get("answer") != NO_INFORMATION
@@ -636,6 +782,13 @@ async def _finalize_flexible_with_package(
             if competing_products_in_package(
                 question, package, product_context=product_context
             ):
+                await _release_unused_held(
+                    held,
+                    embedding_tokens=embedding_tokens
+                    if isinstance(embedding_tokens, int)
+                    else None,
+                    budget_acc=acc,
+                )
                 return _result(
                     "needs_clarification",
                     reason="product_ambiguous",
@@ -660,7 +813,13 @@ async def _finalize_flexible_with_package(
             business_id=business_id,
             budget_user_id=budget_user_id,
             budget_ip_hash=budget_ip_hash,
+            held_reservation=held,
+            embedding_tokens=embedding_tokens
+            if isinstance(embedding_tokens, int)
+            else None,
+            budget_acc=acc,
         )
+        held = None
         try:
             seg, err = await generate_general_ai_segment(
                 question=question,
@@ -688,6 +847,15 @@ async def _finalize_flexible_with_package(
             )
         if seg:
             segments.append(seg)
+    else:
+        await _release_unused_held(
+            held,
+            embedding_tokens=embedding_tokens
+            if isinstance(embedding_tokens, int)
+            else None,
+            budget_acc=acc,
+        )
+        held = None
 
     if not segments:
         segments.append(missing_brand_segment(intent.get("topic")))
@@ -922,38 +1090,44 @@ async def run_yansi_v2_grounded_answer(
     embedding_tokens = None
     vector = None
     model = None
-    # Shared lease for embed→answer; never release-before-embed as "coverage".
+    # Shared lease for the entire logical question (embed → grounded → general).
     held_live_answer_reservation = None
+    budget_acc = _new_budget_acc()
 
     async def _settle_held(
         *,
         outcome: str = "release",
         prompt_tokens=None,
         completion_tokens=None,
+        embedding_tokens_arg=None,
     ) -> None:
         nonlocal held_live_answer_reservation
-        if held_live_answer_reservation is None:
-            return
-        from backend.services.yansi.live_answer_budget import settle_live_answer
-
-        reservation = held_live_answer_reservation
-        held_live_answer_reservation = None
-        await settle_live_answer(
-            reservation,
-            outcome=outcome,  # type: ignore[arg-type]
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-        )
+        if held_live_answer_reservation is not None:
+            budget_acc["held"] = held_live_answer_reservation
+            held_live_answer_reservation = None
+        if outcome == "uncertain":
+            budget_acc["chat_uncertain"] = True
+            if embedding_tokens_arg is None and embedding_calls:
+                budget_acc["embed_usage_unknown"] = True
+        elif outcome == "settled" and isinstance(embedding_tokens_arg, int):
+            _acc_embed(budget_acc, embedding_tokens_arg)
+        await _finalize_budget_acc(budget_acc)
 
     async def _finish(payload: dict[str, Any]) -> dict[str, Any]:
-        """Attach adaptive meta and settle any unconsumed embed/answer lease."""
+        """Attach adaptive meta and settle the logical-question lease once."""
         out = _with_adaptive(payload)
-        await _settle_held(
-            outcome="settled" if embedding_calls else "release",
-            prompt_tokens=embedding_tokens if isinstance(embedding_tokens, int) else None,
-            completion_tokens=0,
-        )
+        if held_live_answer_reservation is not None:
+            budget_acc["held"] = held_live_answer_reservation
+        await _finalize_budget_acc(budget_acc)
         return out
+
+    def _take_held():
+        nonlocal held_live_answer_reservation
+        reservation = held_live_answer_reservation
+        held_live_answer_reservation = None
+        if reservation is not None:
+            budget_acc["held"] = reservation
+        return reservation
 
     if not lexical_only and context.usage_knowledge_version_ids:
         counted = embed_token_count(search_text)
@@ -1000,6 +1174,8 @@ async def run_yansi_v2_grounded_answer(
         try:
             embedded = await embedder(search_text, timeout=12)
         except Exception:
+            budget_acc["embed_dispatched"] = True
+            budget_acc["embed_usage_unknown"] = True
             await _settle_held(outcome="uncertain")
             return _result(
                 "retrieval_unavailable",
@@ -1011,6 +1187,8 @@ async def run_yansi_v2_grounded_answer(
         embedding_calls = 1
         vector, error = _accept_embedding(embedded)
         embedding_tokens = _embedding_tokens(embedded)
+        # Successful dispatch: known usage or conservative unknown — never silent refund.
+        _acc_embed(budget_acc, embedding_tokens)
         if error:
             await _settle_held(outcome="uncertain")
             return _result(
@@ -1166,6 +1344,8 @@ async def run_yansi_v2_grounded_answer(
                 embedding_tokens=embedding_tokens,
                 retrieval_mode=mode,
                 publication=pub_meta,
+                held_live_answer_reservation=_take_held(),
+                budget_acc=budget_acc,
             ))
         return await _finish(_result(
             "no_information",
@@ -1265,6 +1445,8 @@ async def run_yansi_v2_grounded_answer(
                 retrieval_mode=mode,
                 publication=pub_meta,
                 package_status=package.get("status"),
+                held_live_answer_reservation=_take_held(),
+                budget_acc=budget_acc,
             ))
         return await _finish(_result(
             "no_information",
@@ -1285,13 +1467,18 @@ async def run_yansi_v2_grounded_answer(
         nonlocal held_live_answer_reservation
         calls["answer"] += 1
         # Inject grounded policy into the prompt the provider sees.
-        # Token accounting must include this prefix — package_answers only counted
-        # the inner prompt, which under-reserved live-answer USD ceilings.
-        from backend.services.business_yansi.context_builder import ANSWER_MODEL, count_tokens
+        # Token accounting must match the production OpenAI adapter payload
+        # (JSON system instruction + grounded prompt + ChatML framing).
+        from backend.core.llm.providers.openai_client import (
+            build_chat_completion_messages,
+            count_chat_completion_input_tokens,
+        )
+        from backend.services.business_yansi.context_builder import ANSWER_MODEL
         from backend.services.business_yansi.package_answers import MAX_INPUT_TOKENS
 
         grounded_prompt = GROUNDED_SYSTEM_EXTRA + "\n" + prompt
-        total_tokens = count_tokens(grounded_prompt, ANSWER_MODEL)
+        messages = build_chat_completion_messages(grounded_prompt, json_mode=True)
+        total_tokens = count_chat_completion_input_tokens(messages, ANSWER_MODEL)
         if total_tokens is None or total_tokens > MAX_INPUT_TOKENS:
             return {"ok": False, "error": "token_budget"}
 
@@ -1302,13 +1489,15 @@ async def run_yansi_v2_grounded_answer(
             LiveAnswerBudgetError,
             classify_provider_settlement,
             reserve_live_answer,
-            settle_live_answer,
         )
 
-        # Reuse held embed reservation when present (combined accounting).
+        # Reuse held reservation when present; never open a second request quota.
         reservation = held_live_answer_reservation
         if reservation is not None:
             held_live_answer_reservation = None
+        elif budget_acc.get("held") is not None:
+            reservation = budget_acc["held"]
+            budget_acc["held"] = None
         else:
             try:
                 reservation = await reserve_live_answer(
@@ -1331,12 +1520,10 @@ async def run_yansi_v2_grounded_answer(
         finally:
             marker = error if error is not None else generated
             outcome, prompt_tokens, completion_tokens = classify_provider_settlement(marker)
-            await settle_live_answer(
-                reservation,
-                outcome=outcome,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-            )
+            _acc_chat(budget_acc, outcome, prompt_tokens, completion_tokens)
+            # Defer settle until the logical question completes (mixed general may follow).
+            held_live_answer_reservation = reservation
+            budget_acc["held"] = reservation
 
     produced = await _answer_grounded_package(
         stripped,
@@ -1404,6 +1591,8 @@ async def run_yansi_v2_grounded_answer(
             publication=pub_meta,
             produced_usage=produced.get("usage"),
             product_context=focus_ctx or product_context,
+            held_live_answer_reservation=_take_held(),
+            budget_acc=budget_acc,
         )
         return await _finish(flex_out)
 

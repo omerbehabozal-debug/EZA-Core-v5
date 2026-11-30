@@ -155,8 +155,12 @@ async def publish_draft(db,business_id,user_id,draft_id,slug,revision):
                     fail("sealed_draft_mismatch", 409)
                 if snap.media_plan is not None:
                     from backend.services.business_yansi.studio_media import assert_live_plan, media_seal
+                    from backend.services.yansi.external_video_publish_policy import (
+                        assert_media_plan_allows_seal,
+                    )
                     if snap.media_plan.get("seal") != media_seal(snap.media_plan):
                         fail("sealed_media_mismatch", 409)
+                    await assert_media_plan_allows_seal(db, business_id, snap.media_plan)
                     await assert_live_plan(
                         db, business_id, snap.steps, snap.media_plan, sealed_cover_stands=True,
                     )

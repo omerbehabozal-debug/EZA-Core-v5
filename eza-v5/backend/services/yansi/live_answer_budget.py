@@ -30,6 +30,13 @@ MAX_OUTPUT_TOKENS = 500
 # from https://developers.openai.com/api/docs/models/gpt-4o-mini
 _DEFAULT_INPUT_USD_PER_MILLION = Decimal("0.15")
 _DEFAULT_OUTPUT_USD_PER_MILLION = Decimal("0.60")
+# text-embedding-3-small list price (USD / 1M tokens) — keep aligned with openai_client.
+_DEFAULT_EMBEDDING_USD_PER_MILLION = Decimal("0.02")
+# Bound matches grounded_answers.MAX_EMBED_INPUT_TOKENS (reject above this).
+MAX_EMBED_INPUT_TOKENS = 2000
+MAX_EMBEDDING_TOKENS = MAX_EMBED_INPUT_TOKENS
+# Grounded generation + optional general segment for mixed flexible answers.
+DEFAULT_GENERATION_STAGES = 2
 
 _DEFAULT_AUTH_DAILY = 50
 _DEFAULT_ANON_DAILY = 20
@@ -193,14 +200,22 @@ if mode == 'uncertain' then
   return {'uncertain', tostring(reserve_micro)}
 end
 
--- settle known usage: keep count, adjust USD from reserve to actual
+-- settle known usage: keep count; charge actual (including overrun beyond reserve)
 if actual_micro < 0 then actual_micro = 0 end
-if actual_micro > reserve_micro then actual_micro = reserve_micro end
-local refund = reserve_micro - actual_micro
-adj_usd(biz_usd_key, -refund)
-adj_usd(plat_usd_key, -refund)
-redis.call('HSET', lease_key, 'state', 'settled', 'actual_micro', tostring(actual_micro))
-return {'settled', tostring(actual_micro)}
+local overrun_micro = 0
+if actual_micro > reserve_micro then
+  overrun_micro = actual_micro - reserve_micro
+  adj_usd(biz_usd_key, overrun_micro)
+  adj_usd(plat_usd_key, overrun_micro)
+else
+  local refund = reserve_micro - actual_micro
+  adj_usd(biz_usd_key, -refund)
+  adj_usd(plat_usd_key, -refund)
+end
+redis.call('HSET', lease_key, 'state', 'settled',
+  'actual_micro', tostring(actual_micro),
+  'overrun_micro', tostring(overrun_micro))
+return {'settled', tostring(actual_micro), tostring(overrun_micro)}
 """
 
 
@@ -290,6 +305,63 @@ def hash_client_ip(ip: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
 
+def chat_stage_micro(
+    *,
+    input_rate: Decimal | None = None,
+    output_rate: Decimal | None = None,
+) -> int:
+    """Max micro-USD for one chat generation stage at configured tariffs."""
+    in_rate = (
+        input_rate
+        if input_rate is not None
+        else _env_decimal(
+            "BILIGN_LIVE_ANSWER_INPUT_USD_PER_MILLION",
+            _DEFAULT_INPUT_USD_PER_MILLION,
+        )
+    )
+    out_rate = (
+        output_rate
+        if output_rate is not None
+        else _env_decimal(
+            "BILIGN_LIVE_ANSWER_OUTPUT_USD_PER_MILLION",
+            _DEFAULT_OUTPUT_USD_PER_MILLION,
+        )
+    )
+    return _usd_to_micro(
+        studio_token_cost(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, [str(in_rate), str(out_rate)])
+    )
+
+
+def embed_stage_micro() -> int:
+    """Max micro-USD for one embedding stage at the embedding list tariff."""
+    rate = _env_decimal(
+        "BILIGN_LIVE_ANSWER_EMBEDDING_USD_PER_MILLION",
+        _DEFAULT_EMBEDDING_USD_PER_MILLION,
+    )
+    return _usd_to_micro(
+        studio_token_cost(MAX_EMBED_INPUT_TOKENS, 0, [str(rate), "0"])
+    )
+
+
+def compute_reserve_micro(
+    *,
+    include_embedding: bool = True,
+    generation_stages: int = DEFAULT_GENERATION_STAGES,
+    input_rate: Decimal | None = None,
+    output_rate: Decimal | None = None,
+) -> int:
+    """Bounded spend ceiling for one logical live-answer question.
+
+    Includes embedding (when authorized) plus every generation stage that the
+    answer engine may run (grounded + optional general for mixed flexible).
+    """
+    stages = max(1, int(generation_stages))
+    total = chat_stage_micro(input_rate=input_rate, output_rate=output_rate) * stages
+    if include_embedding:
+        total += embed_stage_micro()
+    return total
+
+
 def load_limits() -> LiveAnswerLimits:
     input_rate = _env_decimal(
         "BILIGN_LIVE_ANSWER_INPUT_USD_PER_MILLION",
@@ -299,8 +371,6 @@ def load_limits() -> LiveAnswerLimits:
         "BILIGN_LIVE_ANSWER_OUTPUT_USD_PER_MILLION",
         _DEFAULT_OUTPUT_USD_PER_MILLION,
     )
-    rates = [str(input_rate), str(output_rate)]
-    ceiling = studio_token_cost(MAX_INPUT_TOKENS, MAX_OUTPUT_TOKENS, rates)
     return LiveAnswerLimits(
         auth_daily=_env_int("BILIGN_LIVE_ANSWER_AUTH_DAILY_LIMIT", _DEFAULT_AUTH_DAILY),
         anon_daily=_env_int("BILIGN_LIVE_ANSWER_ANON_DAILY_LIMIT", _DEFAULT_ANON_DAILY),
@@ -315,30 +385,92 @@ def load_limits() -> LiveAnswerLimits:
         ),
         input_per_million=input_rate,
         output_per_million=output_rate,
-        reserve_micro=_usd_to_micro(ceiling),
+        reserve_micro=compute_reserve_micro(
+            include_embedding=True,
+            generation_stages=DEFAULT_GENERATION_STAGES,
+            input_rate=input_rate,
+            output_rate=output_rate,
+        ),
     )
+
+
+def estimate_embedding_micro(
+    embedding_tokens: int | None,
+    *,
+    limits: LiveAnswerLimits | None = None,
+) -> int | None:
+    """Price embedding tokens at the embedding list tariff (not chat input)."""
+    if not isinstance(embedding_tokens, int) or isinstance(embedding_tokens, bool):
+        return None
+    if embedding_tokens < 0:
+        return None
+    caps = limits or load_limits()
+    tokens = min(embedding_tokens, MAX_EMBEDDING_TOKENS)
+    rate = _env_decimal(
+        "BILIGN_LIVE_ANSWER_EMBEDDING_USD_PER_MILLION",
+        _DEFAULT_EMBEDDING_USD_PER_MILLION,
+    )
+    # studio_token_cost(prompt, completion, [in, out]) — embedding is input-only.
+    usd = studio_token_cost(tokens, 0, [str(rate), "0"])
+    # Cap at the embedding stage ceiling, not the full multi-stage reserve.
+    return min(_usd_to_micro(usd), embed_stage_micro())
 
 
 def estimate_usage_micro(
     *,
-    prompt_tokens: int | None,
-    completion_tokens: int | None,
+    prompt_tokens: int | None = None,
+    completion_tokens: int | None = None,
+    embedding_tokens: int | None = None,
     limits: LiveAnswerLimits | None = None,
+    cap_to_reserve: bool = False,
 ) -> int | None:
-    """Return known cost in micro-USD, or None when usage is incomplete."""
-    if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
-        return None
-    if not isinstance(completion_tokens, int) or isinstance(completion_tokens, bool):
-        return None
-    if prompt_tokens < 0 or completion_tokens < 0:
-        return None
+    """Return known combined cost in micro-USD, or None when usage is incomplete.
+
+    Chat tokens and embedding tokens are priced with their respective tariffs.
+    At least one complete usage component is required. Missing chat usage when
+    chat tokens were expected is signaled by callers via ``uncertain``.
+
+    By default returns the **actual** tariff cost (no silent clip to the
+    reservation ceiling). Pass ``cap_to_reserve=True`` only for pre-dispatch
+    planning estimates.
+    """
     caps = limits or load_limits()
-    # Never settle above the reserved ceiling for one call.
-    prompt_tokens = min(prompt_tokens, MAX_INPUT_TOKENS)
-    completion_tokens = min(completion_tokens, MAX_OUTPUT_TOKENS)
-    rates = [str(caps.input_per_million), str(caps.output_per_million)]
-    usd = studio_token_cost(prompt_tokens, completion_tokens, rates)
-    return min(_usd_to_micro(usd), caps.reserve_micro)
+    chat_micro = 0
+    has_chat = False
+    if prompt_tokens is not None or completion_tokens is not None:
+        if not isinstance(prompt_tokens, int) or isinstance(prompt_tokens, bool):
+            return None
+        if not isinstance(completion_tokens, int) or isinstance(completion_tokens, bool):
+            return None
+        if prompt_tokens < 0 or completion_tokens < 0:
+            return None
+        has_chat = True
+        p = max(0, prompt_tokens)
+        c = max(0, completion_tokens)
+        rates = [str(caps.input_per_million), str(caps.output_per_million)]
+        chat_micro = _usd_to_micro(studio_token_cost(p, c, rates))
+
+    embed_micro = 0
+    has_embed = False
+    if embedding_tokens is not None:
+        if not isinstance(embedding_tokens, int) or isinstance(embedding_tokens, bool):
+            return None
+        if embedding_tokens < 0:
+            return None
+        has_embed = True
+        rate = _env_decimal(
+            "BILIGN_LIVE_ANSWER_EMBEDDING_USD_PER_MILLION",
+            _DEFAULT_EMBEDDING_USD_PER_MILLION,
+        )
+        # Actual settlement must not clip embedding tokens to the stage bound.
+        embed_micro = _usd_to_micro(studio_token_cost(embedding_tokens, 0, [str(rate), "0"]))
+
+    if not has_chat and not has_embed:
+        return None
+    total = chat_micro + embed_micro
+    if cap_to_reserve:
+        return min(total, caps.reserve_micro)
+    return total
 
 
 def _ttl_ms_until_utc_midnight(now: datetime | None = None) -> int:
@@ -508,13 +640,21 @@ async def _memory_settle(
         if outcome == "uncertain":
             lease["state"] = "uncertain"
             lease["actual_micro"] = reserve
+            lease["overrun_micro"] = 0
             return
-        actual = reserve if actual_micro is None else max(0, min(int(actual_micro), reserve))
-        refund = reserve - actual
-        adj(lease["biz_usd_key"], -refund)
-        adj(lease["plat_usd_key"], -refund)
+        actual = reserve if actual_micro is None else max(0, int(actual_micro))
+        overrun = 0
+        if actual > reserve:
+            overrun = actual - reserve
+            adj(lease["biz_usd_key"], overrun)
+            adj(lease["plat_usd_key"], overrun)
+        else:
+            refund = reserve - actual
+            adj(lease["biz_usd_key"], -refund)
+            adj(lease["plat_usd_key"], -refund)
         lease["state"] = "settled"
         lease["actual_micro"] = actual
+        lease["overrun_micro"] = overrun
 
 
 async def reserve_live_answer(
@@ -603,6 +743,7 @@ async def settle_live_answer(
     outcome: Outcome,
     prompt_tokens: int | None = None,
     completion_tokens: int | None = None,
+    embedding_tokens: int | None = None,
 ) -> None:
     if reservation is None:
         return
@@ -612,6 +753,7 @@ async def settle_live_answer(
         actual = estimate_usage_micro(
             prompt_tokens=prompt_tokens,
             completion_tokens=completion_tokens,
+            embedding_tokens=embedding_tokens,
         )
         if actual is None:
             # Usage missing → keep conservative reserved ceiling.

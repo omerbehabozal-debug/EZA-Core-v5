@@ -23,6 +23,7 @@ from backend.models.business_brand_assets import BusinessBrandAsset,BusinessKnow
 from backend.models.business_video_cover_jobs import BusinessVideoCoverJob
 from backend.models.business_cover_ai import BusinessCoverAiProposal, BusinessCoverAiUsage
 from backend.models.business_media_observations import BusinessMediaObservation, BusinessMediaObservationFrame
+from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
 from backend.services.business_yansi import service as svc
 from backend.services.business_yansi import applications as apps
 from backend.services.business_yansi.answers import BusinessHistory,answer,bind_business_history,NO_INFORMATION,validate_quotes
@@ -35,7 +36,7 @@ async def sample(monkeypatch):
     monkeypatch.setenv('BILIGN_BUSINESS_ENABLED','true')
     monkeypatch.setenv('BILIGN_BUSINESS_RAG_ENABLED','false')
     engine=create_async_engine('sqlite+aiosqlite:///:memory:')
-    tables=[User.__table__,UserCapability.__table__,Organization.__table__,OrganizationUser.__table__,StandaloneConversation.__table__,StandaloneConversationMessage.__table__,MirrorNetworkNode.__table__,BusinessProfile.__table__,BusinessMember.__table__,BusinessKnowledgeVersion.__table__,BusinessBrandAsset.__table__,BusinessKnowledgeAssetLink.__table__,BusinessVideoCoverJob.__table__,BusinessMediaObservation.__table__,BusinessMediaObservationFrame.__table__,BusinessYansiDraft.__table__,BusinessPublication.__table__,BusinessBrandApplication.__table__,BusinessApplicationEvent.__table__,BusinessCoverAiProposal.__table__,BusinessCoverAiUsage.__table__]
+    tables=[User.__table__,UserCapability.__table__,Organization.__table__,OrganizationUser.__table__,StandaloneConversation.__table__,StandaloneConversationMessage.__table__,MirrorNetworkNode.__table__,BusinessProfile.__table__,BusinessMember.__table__,BusinessKnowledgeVersion.__table__,BusinessBrandAsset.__table__,BusinessKnowledgeAssetLink.__table__,BusinessVideoCoverJob.__table__,BusinessMediaObservation.__table__,BusinessMediaObservationFrame.__table__,BusinessYansiDraft.__table__,BusinessPublication.__table__,BusinessBrandApplication.__table__,BusinessApplicationEvent.__table__,BusinessCoverAiProposal.__table__,BusinessCoverAiUsage.__table__,YansiV2ConversationDraft.__table__]
     async with engine.begin() as connection:await connection.run_sync(lambda c:Base.metadata.create_all(c,tables=tables))
     async with async_sessionmaker(engine,expire_on_commit=False)() as db:
         owner=User(id=uuid.uuid4(),email='owner@example.test',role='user',is_active=True)
@@ -286,6 +287,37 @@ async def test_api_role_cannot_forge_verification(sample):
         response=await client.get(f'/api/business-yansi/{s.business.id}/knowledge')
         assert response.status_code==403
     assert s.business.verified
+
+
+@pytest.mark.asyncio
+async def test_final_ux_rollout_is_server_owned_per_business(sample, monkeypatch):
+    import httpx
+
+    s = sample
+    s.business.product_kind = "business"
+    s.business.product_revision = 1
+    await s.db.commit()
+    monkeypatch.setenv("BUSINESS_SIMPLE_CREATION_ENABLED", "true")
+    monkeypatch.setenv("BUSINESS_DIRECT_PUBLICATION_ENABLED", "true")
+    monkeypatch.setenv("BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS", str(s.business.id))
+    app = FastAPI()
+    app.include_router(routes.router)
+    app.dependency_overrides[routes.get_db] = lambda: s.db
+    app.dependency_overrides[routes.get_current_user] = lambda: {"user_id": str(s.owner.id), "role": "user"}
+    async with httpx.AsyncClient(app=app, base_url="http://test") as client:
+        listing = await client.get("/api/business-yansi")
+        assert listing.status_code == 200
+        listed = listing.json()["items"][0]
+        assert listed["businessFinalUxEligible"] is True
+        overview = await client.get(f"/api/business-yansi/{s.business.id}/overview")
+        assert overview.status_code == 200
+        assert overview.json()["business"]["businessFinalUxEligible"] is True
+
+    monkeypatch.delenv("BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS", raising=False)
+    async with httpx.AsyncClient(app=app, base_url="http://test") as client:
+        listing = await client.get("/api/business-yansi")
+        assert listing.status_code == 200
+        assert listing.json()["items"][0]["businessFinalUxEligible"] is False
 
 @pytest.mark.asyncio
 async def test_editor_preview_does_not_spend_message_quota(sample, monkeypatch):

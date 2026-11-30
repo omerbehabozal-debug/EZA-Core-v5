@@ -120,7 +120,13 @@ export async function prepareBusinessSources(
 /** POST /api/business-direct/{id}/sources/prepare-upload (PDF multipart) */
 export async function prepareBusinessSourcesPdfUpload(
   businessId: string,
-  input: { pdf: File; creatorText?: string; title?: string }
+  input: {
+    pdf: File;
+    creatorText?: string;
+    title?: string;
+    /** Optional logical operation id — same convention as direct-publish idempotencyKey. */
+    idempotencyKey?: string | null;
+  }
 ): Promise<PrepareSourcesResult> {
   const token = getAuthToken();
   if (!token) throw new Error('Business yönetimi için giriş yapmalısın.');
@@ -128,6 +134,8 @@ export async function prepareBusinessSourcesPdfUpload(
   body.append('pdf', input.pdf);
   if (input.creatorText) body.append('creatorText', input.creatorText);
   if (input.title) body.append('title', input.title);
+  const op = (input.idempotencyKey ?? '').trim();
+  if (op) body.append('idempotencyKey', op);
   if (localBusinessFixtureAllowed()) body.append('allowFixture', 'true');
   let response: Response;
   try {

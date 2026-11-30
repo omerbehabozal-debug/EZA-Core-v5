@@ -296,7 +296,13 @@ def store_image(business_id, image_bytes: bytes) -> str:
 
 
 def read_stored_image(business_id, locator: str) -> tuple[bytes, str]:
-    """Read one stored image for an authenticated Studio preview. The locator is not a public URL."""
+    """Read one stored image; content-addressed objects are digest-verified.
+
+    For ``brand-assets/{business}/{sha256}.{ext}`` locators, bytes are verified
+    against the expected digest and the verified buffer is returned (the file is
+    not re-opened after verification). Digest mismatch fails closed. Non
+    content-addressed locators are not claimed immutable here.
+    """
     business = str(uid(business_id))
     normalized = normalize_asset(
         business_id=business,
@@ -316,6 +322,11 @@ def read_stored_image(business_id, locator: str) -> tuple[bytes, str]:
     mime = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(ext)
     if mime is None:
         fail("asset_file_unavailable", 404)
+    digest_part = name.rsplit(".", 1)[0]
+    if len(digest_part) == 64 and all(c in "0123456789abcdef" for c in digest_part.lower()):
+        payload = _verify_hash_file(target, digest_part.lower())
+        return payload, mime
+    # Legacy / non-CAS storage — integrity not established by digest pin.
     return target.read_bytes(), mime
 
 
@@ -677,6 +688,13 @@ async def update_asset(db, business_id, user_id, asset_id, data, *, image_bytes=
             locator = image_locator(business_id, pending_image)
             kind = "storage"
         elif snap.asset_type in {"video", "link"} and data.get("locator"):
+            # Beta: do not allow mutating or introducing external HTTPS video locators
+            # for publication-bound library rows (immutable/revocable delivery unavailable).
+            if snap.asset_type == "video" and (
+                snap.locator_kind == "https"
+                or str(data.get("locator") or "").lower().startswith("http")
+            ):
+                fail("external_https_video_publish_disabled", 422)
             locator = data["locator"]
             kind = "https"
         fields = normalize_asset(

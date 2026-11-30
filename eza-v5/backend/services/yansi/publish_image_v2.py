@@ -442,6 +442,7 @@ async def publish_single_image_grounded_v2(
     idempotency_key: str | None = None,
     approval_note: str | None = None,
     commit: bool = True,
+    via_product_adapter: str | None = None,
 ) -> dict[str, Any]:
     """Atomically publish one grounded image Yansı V2.
 
@@ -452,7 +453,15 @@ async def publish_single_image_grounded_v2(
 
     Idempotency: same ``idempotency_key`` on the same node returns the prior
     publication without creating a duplicate version.
+
+    Classified product tenants must enter through an authorized product adapter
+    (``via_product_adapter``); shared HTTP alone is insufficient.
     """
+    from backend.services.yansi.product_publication_boundary import (
+        ProductPublicationBoundaryError,
+        assert_classified_image_publish,
+    )
+
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
     asset_uuid = _uuid(asset_id, "asset_not_found")
@@ -474,6 +483,13 @@ async def publish_single_image_grounded_v2(
     blocked = public_publish_block_reason(business)
     if blocked is not None:
         raise ImagePublishV2Error(blocked)
+    # Product/adapter decision before any publication mutation.
+    try:
+        assert_classified_image_publish(
+            business, via_product_adapter=via_product_adapter
+        )
+    except ProductPublicationBoundaryError as exc:
+        raise ImagePublishV2Error(exc.code) from exc
     asset = await _load_asset_for_update(db, asset_uuid)
     asset = assert_image_asset_publishable(
         asset,

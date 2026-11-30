@@ -11,16 +11,20 @@ knowledge versions from creator inputs. No paid AI / OCR in this module.
 """
 from __future__ import annotations
 
+import hashlib
 import re
 import uuid
 from typing import Any
 
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.identity_realm import REALM_PLATFORM
 from backend.models.business_brand_assets import BusinessBrandAsset
 from backend.models.business_yansi import BusinessKnowledgeVersion as Knowledge
 from backend.models.business_yansi import BusinessProfile
+from backend.models.production import ProvisioningReceipt
 from backend.services.business_yansi import service as svc
 from backend.services.business_yansi.product_authorization import (
     PRODUCT_BUSINESS,
@@ -31,6 +35,10 @@ from backend.services.business_yansi.studio_validation import digest
 from backend.services.business_yansi.tenant_capabilities import (
     CAP_YANSI_PREPARE,
     require_tenant_capability,
+)
+from backend.services.tenant_provisioning import (
+    canonical_request_digest,
+    validate_idempotency_key,
 )
 from backend.services.yansi import ai_conversation_proposal_v2 as proposals
 from backend.services.yansi import conversation_draft_v2 as drafts
@@ -45,6 +53,7 @@ MAX_SOURCE_CHARS = 50_000
 MIN_PASSAGE_CHARS = 8
 MAX_PASSAGE_CHARS = 4000
 CREATOR_SOURCE_CATEGORY = "business_simple_source"
+NS_BUSINESS_DIRECT_PREPARE = "business.direct.prepare_sources"
 
 
 def __getattr__(name: str):
@@ -94,22 +103,22 @@ def bounded_passage_preview(content: str) -> list[dict[str, Any]]:
     return passages
 
 
-def extract_supported_document_text(
+async def extract_supported_document_text(
     *,
     document_text: str | None = None,
     pdf_bytes: bytes | None = None,
 ) -> tuple[str, str, dict[str, Any]]:
     """PDF/document intake: automatic text-layer extraction when bytes are provided.
 
-    Priority: pdf_bytes (server extract) → document_text (pre-extracted).
+    Priority: pdf_bytes (server extract off the event loop) → document_text.
     No OCR. No external processing. User is not required to supply documentText
     when a valid text-layer PDF is uploaded.
     """
     meta: dict[str, Any] = {"ocrUsed": False, "externalProcessing": False}
     if pdf_bytes is not None:
-        from backend.services.business_pdf_text import extract_pdf_text_layer
+        from backend.services.business_pdf_text import extract_pdf_text_layer_async
 
-        text, extract_meta = extract_pdf_text_layer(pdf_bytes)
+        text, extract_meta = await extract_pdf_text_layer_async(pdf_bytes)
         meta.update(extract_meta)
         # Optional document_text is ignored when bytes extract succeeds (server is source of truth).
         del document_text
@@ -134,6 +143,77 @@ async def _assert_business_prepare_context(db: AsyncSession, business_id, actor_
     return brand
 
 
+def prepare_sources_request_digest(
+    *,
+    business_id,
+    principal_user_id,
+    title: str | None,
+    creator_text: str | None,
+    document_text: str | None,
+    pdf_bytes: bytes | None,
+    existing_knowledge_version_ids: list[str] | None,
+    brand_asset_ids: list[str] | None,
+) -> str:
+    """Digest of normalized prepare inputs — includes PDF bytes, not extracted text alone."""
+    pdf_sha = (
+        hashlib.sha256(bytes(pdf_bytes)).hexdigest() if pdf_bytes is not None else None
+    )
+    return canonical_request_digest(
+        {
+            "businessId": str(uid(business_id)).lower(),
+            "principalUserId": str(uid(principal_user_id)).lower(),
+            "title": (title or "").strip(),
+            "creatorText": (creator_text or "").strip(),
+            "documentText": (document_text or "").strip(),
+            "pdfSha256": pdf_sha,
+            "existingKnowledgeVersionIds": [
+                str(x).lower() for x in (existing_knowledge_version_ids or [])
+            ],
+            "brandAssetIds": [str(x).lower() for x in (brand_asset_ids or [])],
+        }
+    )
+
+
+async def _load_prepare_receipt(
+    db: AsyncSession, *, principal_user_id, idempotency_key: str
+) -> ProvisioningReceipt | None:
+    return await db.scalar(
+        select(ProvisioningReceipt).where(
+            ProvisioningReceipt.operation_namespace == NS_BUSINESS_DIRECT_PREPARE,
+            ProvisioningReceipt.principal_user_id == uid(principal_user_id),
+            ProvisioningReceipt.idempotency_key == idempotency_key,
+        )
+    )
+
+
+def _prepare_result_envelope(
+    *,
+    business_id,
+    prepared: list[dict[str, Any]],
+    knowledge_pins: list[dict[str, Any]],
+    asset_refs: list[dict[str, Any]],
+    operation_id: str | None,
+    idempotent: bool,
+) -> dict[str, Any]:
+    return {
+        "businessId": str(uid(business_id)),
+        "preparedSources": prepared,
+        "knowledgeSourcePins": knowledge_pins,
+        "brandAssets": asset_refs,
+        "knowledgePoolMandatory": False,
+        "paidOcrUsed": False,
+        "paidAiUsed": False,
+        "operationId": operation_id,
+        "idempotent": idempotent,
+        "sourcePermissionModel": {
+            "usageViaPins": True,
+            "viewRequiresPublicAllowed": True,
+            "simpleSourcesPublicAllowed": False,
+            "originalPdfStoredOnKnowledgeRow": False,
+        },
+    }
+
+
 async def prepare_business_sources(
     db: AsyncSession,
     claims: dict[str, Any],
@@ -146,16 +226,39 @@ async def prepare_business_sources(
     brand_asset_ids: list[str] | None = None,
     title: str | None = None,
     allow_fixture: bool = False,
+    operation_id: str | None = None,
 ) -> dict[str, Any]:
     """Auto-prepare private versioned source material. Knowledge Pool UI optional.
 
     Permissions:
     - sourceUsageAllowed: may pin into drafts / publish grounding
     - sourceViewingAllowed: originals remain private (no public document exposure)
+
+    When ``operation_id`` is set, ProvisioningReceipt binds the logical prepare
+    (principal + tenant namespace + key + request digest). Content-equal reuse is
+    never inferred — intentionally separate uploads need distinct operation IDs.
     """
     assert_simple_creation_enabled(allow_fixture=allow_fixture)
     user = await svc.actor(db, claims)
-    await _assert_business_prepare_context(db, business_id, user.id)
+    brand = await _assert_business_prepare_context(db, business_id, user.id)
+    from backend.services.business_activation import assert_business_final_ux_rollout_for_write
+
+    assert_business_final_ux_rollout_for_write(brand)
+
+    key: str | None = None
+    if operation_id is not None and str(operation_id).strip():
+        key = validate_idempotency_key(str(operation_id).strip())
+
+    request_digest = prepare_sources_request_digest(
+        business_id=business_id,
+        principal_user_id=user.id,
+        title=title,
+        creator_text=creator_text,
+        document_text=document_text,
+        pdf_bytes=pdf_bytes,
+        existing_knowledge_version_ids=existing_knowledge_version_ids,
+        brand_asset_ids=brand_asset_ids,
+    )
 
     prepared: list[dict[str, Any]] = []
     knowledge_pins: list[dict[str, Any]] = []
@@ -209,71 +312,148 @@ async def prepare_business_sources(
     if creator_text is not None and str(creator_text).strip():
         texts.append((_normalize_text(creator_text), "creator_text", "creator", {}))
     if document_text is not None or pdf_bytes is not None:
-        body, origin, extract_meta = extract_supported_document_text(
+        body, origin, extract_meta = await extract_supported_document_text(
             document_text=document_text, pdf_bytes=pdf_bytes
         )
         texts.append((body, origin, "document", extract_meta))
 
-    for content, origin, kind, extract_meta in texts:
-        passages = bounded_passage_preview(content)
-        if not passages:
-            fail("source_no_bounded_passages", 422)
-        label = (title or "").strip() or f"Business source ({kind})"
-        row = await svc.create_knowledge(
-            db,
-            business_id,
-            user.id,
-            {
-                "title": label[:200],
-                "category": CREATOR_SOURCE_CATEGORY,
-                "content": content,
-                "source": f"business_simple:{origin}",
-                # Usage via draft pins / bundle allowlist only.
-                # publicAllowed=False ⇒ bundle viewAllowed=False; not in published_knowledge
-                # public projections; original PDF bytes are never stored on the row.
-                "publicAllowed": False,
-            },
-        )
-        knowledge_pins.append(
-            {
-                "knowledgeVersionId": str(row.id).lower(),
-                "expectedRevision": int(row.revision),
-            }
-        )
-        prepared.append(
-            {
-                "kind": kind,
-                "origin": origin,
-                "knowledgeVersionId": str(row.id).lower(),
-                "revision": int(row.revision),
-                "publicAllowed": False,
-                "passageCount": len(passages),
-                "sourceUsageAllowed": True,
-                "sourceViewingAllowed": False,
-                "publicOriginalExposed": False,
-                "knowledgePoolMandatory": False,
-                "extraction": extract_meta or None,
-            }
+    # Atomic multi-source prepare: one caller-owned transaction; no mid-loop commit.
+    created_rows: list[Any] = []
+    try:
+        await svc._lock_business_row(db, business_id)
+
+        if key:
+            existing_receipt = await _load_prepare_receipt(
+                db, principal_user_id=user.id, idempotency_key=key
+            )
+            if existing_receipt is not None:
+                if str(existing_receipt.business_id) != str(uid(business_id)):
+                    fail("prepare_idempotency_conflict", 409)
+                if str(existing_receipt.request_digest) != request_digest:
+                    fail("prepare_idempotency_conflict", 409)
+                payload = dict(existing_receipt.result_payload or {})
+                payload["operationId"] = key
+                payload["idempotent"] = True
+                return payload
+
+        for content, origin, kind, extract_meta in texts:
+            passages = bounded_passage_preview(content)
+            if not passages:
+                fail("source_no_bounded_passages", 422)
+            source_key = f"business_simple:{origin}"
+            # Intentionally no content-equal merge — distinct logical ops create
+            # distinct sources even when extracted text matches.
+            label = (title or "").strip() or f"Business source ({kind})"
+            row = await svc.create_knowledge(
+                db,
+                business_id,
+                user.id,
+                {
+                    "title": label[:200],
+                    "category": CREATOR_SOURCE_CATEGORY,
+                    "content": content,
+                    "source": source_key,
+                    # Usage via draft pins / bundle allowlist only.
+                    # publicAllowed=False ⇒ not in published_knowledge projections;
+                    # original PDF bytes are never stored on the row.
+                    "publicAllowed": False,
+                },
+                commit=False,
+            )
+            created_rows.append(row)
+            knowledge_pins.append(
+                {
+                    "knowledgeVersionId": str(row.id).lower(),
+                    "expectedRevision": int(row.revision),
+                }
+            )
+            prepared.append(
+                {
+                    "kind": kind,
+                    "origin": origin,
+                    "knowledgeVersionId": str(row.id).lower(),
+                    "revision": int(row.revision),
+                    "publicAllowed": False,
+                    "passageCount": len(passages),
+                    "sourceUsageAllowed": True,
+                    "sourceViewingAllowed": False,
+                    "publicOriginalExposed": False,
+                    "knowledgePoolMandatory": False,
+                    "extraction": extract_meta or None,
+                    "idempotentReuse": False,
+                }
+            )
+
+        if not knowledge_pins and not asset_refs:
+            fail("no_source_material", 422)
+
+        result = _prepare_result_envelope(
+            business_id=business_id,
+            prepared=prepared,
+            knowledge_pins=knowledge_pins,
+            asset_refs=asset_refs,
+            operation_id=key,
+            idempotent=False,
         )
 
-    if not knowledge_pins and not asset_refs:
-        fail("no_source_material", 422)
+        if key:
+            db.add(
+                ProvisioningReceipt(
+                    id=uuid.uuid4(),
+                    operation_namespace=NS_BUSINESS_DIRECT_PREPARE,
+                    principal_user_id=user.id,
+                    idempotency_key=key,
+                    request_digest=request_digest,
+                    result_payload=result,
+                    organization_id=uid(business_id),
+                    business_id=uid(business_id),
+                )
+            )
 
-    return {
-        "businessId": str(uid(business_id)),
-        "preparedSources": prepared,
-        "knowledgeSourcePins": knowledge_pins,
-        "brandAssets": asset_refs,
-        "knowledgePoolMandatory": False,
-        "paidOcrUsed": False,
-        "paidAiUsed": False,
-        "sourcePermissionModel": {
-            "usageViaPins": True,
-            "viewRequiresPublicAllowed": True,
-            "simpleSourcesPublicAllowed": False,
-            "originalPdfStoredOnKnowledgeRow": False,
-        },
-    }
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            if not key:
+                raise
+            raced = await _load_prepare_receipt(
+                db, principal_user_id=user.id, idempotency_key=key
+            )
+            if raced is None or str(raced.request_digest) != request_digest:
+                fail("prepare_idempotency_conflict", 409)
+            if str(raced.business_id) != str(uid(business_id)):
+                fail("prepare_idempotency_conflict", 409)
+            payload = dict(raced.result_payload or {})
+            payload["operationId"] = key
+            payload["idempotent"] = True
+            return payload
+
+        # Index sync is best-effort on a detached AsyncSession so rag's internal
+        # rollback cannot expire caller-owned ORM instances.
+        if created_rows:
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            async_engine = db.bind
+            if async_engine is None:
+                await svc._sync_knowledge_index(db, list(created_rows))
+            else:
+                version_ids = [row.id for row in created_rows]
+                SyncSession = async_sessionmaker(
+                    async_engine, expire_on_commit=False
+                )
+                async with SyncSession() as sync_db:
+                    versions = []
+                    for vid in version_ids:
+                        loaded = await sync_db.get(Knowledge, vid)
+                        if loaded is not None:
+                            versions.append(loaded)
+                    if versions:
+                        await svc._sync_knowledge_index(sync_db, versions)
+    except Exception:
+        await db.rollback()
+        raise
+
+    return result
 
 
 async def create_simple_conversation_draft(
@@ -293,7 +473,10 @@ async def create_simple_conversation_draft(
     """Editable draft from creator / AI-applied content. Cover optional."""
     assert_simple_creation_enabled(allow_fixture=allow_fixture)
     user = await svc.actor(db, claims)
-    await _assert_business_prepare_context(db, business_id, user.id)
+    brand = await _assert_business_prepare_context(db, business_id, user.id)
+    from backend.services.business_activation import assert_business_final_ux_rollout_for_write
+
+    assert_business_final_ux_rollout_for_write(brand)
     try:
         created = await drafts.create_conversation_draft_v2(
             db,
@@ -331,7 +514,10 @@ async def apply_ai_proposal_to_simple_draft(
     """Reuse V2 proposal apply — never publishes, never auto-triggers paid gen."""
     assert_simple_creation_enabled(allow_fixture=allow_fixture)
     user = await svc.actor(db, claims)
-    await _assert_business_prepare_context(db, business_id, user.id)
+    brand = await _assert_business_prepare_context(db, business_id, user.id)
+    from backend.services.business_activation import assert_business_final_ux_rollout_for_write
+
+    assert_business_final_ux_rollout_for_write(brand)
     try:
         applied = await proposals.apply_conversation_proposal_v2(
             db,

@@ -28,7 +28,12 @@ export default function BusinessMediaBlocks({ blocks, layout, imageSrc }: { bloc
     >
       {blocks.map((block) => {
         if (block.type === 'image') {
-          const src = imageSrc ?? businessMediaUrl(block.contentPath);
+          // Studio draft preview may pass blob:/https absolute src via contentPath.
+          const direct =
+            block.contentPath.startsWith('blob:') ||
+            block.contentPath.startsWith('https:') ||
+            block.contentPath.startsWith('http:');
+          const src = imageSrc ?? (direct ? block.contentPath : businessMediaUrl(block.contentPath));
           return (
             <button
               key={block.assetId}

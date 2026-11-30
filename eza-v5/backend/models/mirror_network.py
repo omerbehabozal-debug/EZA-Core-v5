@@ -54,6 +54,7 @@ class MirrorNetworkNode(Base):
     )
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4, index=True)
+    # Migration-backed width: VARCHAR(64) — shared HTTP max aligned to storage.
     slug = Column(String(64), unique=True, nullable=False, index=True)
 
     user_id = Column(

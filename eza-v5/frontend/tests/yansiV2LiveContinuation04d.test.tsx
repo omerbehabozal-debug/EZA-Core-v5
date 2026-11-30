@@ -48,6 +48,28 @@ vi.mock('@/hooks/useSainaMinWidth', () => ({
   useSainaCompactShell: () => true,
 }));
 
+vi.mock('@/context/AuthContext', () => ({
+  useAuth: () => ({
+    isAuthenticated: false,
+    isAuthReady: true,
+    logout: vi.fn(),
+    user: null,
+  }),
+}));
+
+vi.mock('@/lib/eza/mirror/journey/personalContinuationApi', () => ({
+  answerPersonalContinuation: vi.fn(async () => ({
+    ok: false,
+    disabled: true,
+    code: 'unauthenticated',
+  })),
+  resumePersonalContinuation: vi.fn(async () => ({
+    ok: false,
+    disabled: true,
+    code: 'unauthenticated',
+  })),
+}));
+
 function conversationPub() {
   return parseYansiV2PublicPublication({
     status: 'ok',

@@ -304,6 +304,9 @@ export default function BusinessYansiConversationCreate({
   const [sawApproved, setSawApproved] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
   const idempotencyRef = useRef(newIdempotencyKey('publish'));
+  /** Same logical PDF upload reuses this key; a new File selection gets a new key. */
+  const preparePdfOpKeyRef = useRef<string | null>(null);
+  const preparePdfFileKeyRef = useRef<string | null>(null);
   const proposeKeyRef = useRef(newIdempotencyKey('v2prop'));
   const actionLock = useRef(false);
   const publishGuardRef = useRef(false);
@@ -878,11 +881,23 @@ export default function BusinessYansiConversationCreate({
     setPrepareBusy(true);
     setError(null);
     try {
+      let prepareKey: string | undefined;
+      if (opts.pdf) {
+        const fileKey = `${opts.pdf.name}:${opts.pdf.size}:${opts.pdf.lastModified}`;
+        // Lost/failed response: keep the same logical key for retries of this file.
+        // Successful upload retires the key below so a later intentional re-select is new.
+        if (preparePdfFileKeyRef.current !== fileKey || !preparePdfOpKeyRef.current) {
+          preparePdfOpKeyRef.current = newIdempotencyKey('prep');
+          preparePdfFileKeyRef.current = fileKey;
+        }
+        prepareKey = preparePdfOpKeyRef.current;
+      }
       const prepared = opts.pdf
         ? await prepareBusinessSourcesPdfUpload(businessId, {
             pdf: opts.pdf,
             creatorText: creatorText.trim() || undefined,
             title: draft.title.trim() || undefined,
+            idempotencyKey: prepareKey,
           })
         : await prepareBusinessSources(businessId, {
             creatorText: creatorText.trim() || undefined,
@@ -890,6 +905,11 @@ export default function BusinessYansiConversationCreate({
             existingKnowledgeVersionIds: draft.linkedKnowledgeIds,
             brandAssetIds: draft.coverAssetId ? [draft.coverAssetId] : [],
           });
+      if (opts.pdf) {
+        // Retire completed operation identity so a later identical-file pick is distinct.
+        preparePdfOpKeyRef.current = null;
+        preparePdfFileKeyRef.current = null;
+      }
       const pins = Array.isArray(prepared.knowledgeSourcePins)
         ? prepared.knowledgeSourcePins
         : [];
@@ -902,6 +922,7 @@ export default function BusinessYansiConversationCreate({
       }
       await onKnowledgeChanged?.();
     } catch (err) {
+      // Preserve preparePdfOpKeyRef / preparePdfFileKeyRef on failure (lost response retry).
       setError(mapErr(err));
     } finally {
       setPrepareBusy(false);

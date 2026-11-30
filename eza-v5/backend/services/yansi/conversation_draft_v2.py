@@ -514,7 +514,16 @@ async def create_conversation_draft_v2(
 ) -> dict[str, Any]:
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
-    await _lock_actor_context(db, biz, actor_id, minimum="editor")
+    business, _actor = await _lock_actor_context(db, biz, actor_id, minimum="editor")
+    try:
+        from backend.services.yansi.product_publication_boundary import (
+            ProductPublicationBoundaryError,
+            assert_shared_v2_draft_write,
+        )
+
+        assert_shared_v2_draft_write(business)
+    except ProductPublicationBoundaryError as exc:
+        raise ConversationDraftV2Error(exc.code) from exc
 
     title_text = (title or "").strip()
     if not title_text or len(title_text) > 200:
@@ -616,7 +625,16 @@ async def revise_conversation_draft_v2(
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
     draft_uuid = _uuid(draft_id, "draft_not_found")
-    await _lock_actor_context(db, biz, actor_id, minimum="editor")
+    business, _actor = await _lock_actor_context(db, biz, actor_id, minimum="editor")
+    try:
+        from backend.services.yansi.product_publication_boundary import (
+            ProductPublicationBoundaryError,
+            assert_shared_v2_draft_write,
+        )
+
+        assert_shared_v2_draft_write(business)
+    except ProductPublicationBoundaryError as exc:
+        raise ConversationDraftV2Error(exc.code) from exc
 
     row = await _load_draft_for_update(db, business_id=biz, draft_id=draft_uuid)
     if int(row.revision) != int(expected_revision):
@@ -711,6 +729,7 @@ async def transition_conversation_draft_v2(
     expected_revision: int,
     approval_note: str | None = None,
     commit: bool = True,
+    via_product_adapter: str | None = None,
 ) -> dict[str, Any]:
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
@@ -720,7 +739,20 @@ async def transition_conversation_draft_v2(
         raise ConversationDraftV2Error("invalid_transition")
 
     minimum = "owner" if target_status == "approved" else "editor"
-    await _lock_actor_context(db, biz, actor_id, minimum=minimum)
+    business, _actor = await _lock_actor_context(db, biz, actor_id, minimum=minimum)
+    try:
+        from backend.services.yansi.product_publication_boundary import (
+            ProductPublicationBoundaryError,
+            assert_shared_v2_draft_write,
+        )
+
+        assert_shared_v2_draft_write(
+            business,
+            target=target_status,
+            via_product_adapter=via_product_adapter,
+        )
+    except ProductPublicationBoundaryError as exc:
+        raise ConversationDraftV2Error(exc.code) from exc
     row = await _load_draft_for_update(db, business_id=biz, draft_id=draft_uuid)
     if int(row.revision) != int(expected_revision):
         raise ConversationDraftV2Error("revision_conflict")

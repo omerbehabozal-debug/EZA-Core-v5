@@ -8,13 +8,14 @@ from __future__ import annotations
 from typing import Any
 
 from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.deps import require_corporate_principal
 from backend.core.utils.dependencies import get_db
 from backend.services import corporate_reviewed_publication as reviewed
 from backend.services import corporate_workspace as workspace
+from backend.services.business_activation import resolve_allow_fixture
 
 router = APIRouter(
     prefix="/api/corporate-workspace",
@@ -24,16 +25,16 @@ router = APIRouter(
 
 class TransitionBody(BaseModel):
     target: str = Field(min_length=1, max_length=32)
-    expectedRevision: int = Field(ge=1)
+    expectedRevision: StrictInt = Field(ge=1)
     approvalNote: str | None = Field(default=None, max_length=500)
     allowFixture: bool = False
 
 
 class PublishBody(BaseModel):
-    expectedDraftRevision: int | None = Field(default=None, ge=1)
-    slug: str | None = None
+    expectedDraftRevision: StrictInt | None = Field(default=None, ge=1)
+    slug: str | None = Field(default=None, max_length=64)
     nodeId: str | None = None
-    expectedCurrentVersion: int | None = None
+    expectedCurrentVersion: StrictInt | None = Field(default=None, ge=0)
     idempotencyKey: str | None = Field(default=None, max_length=128)
     allowFixture: bool = False
     sealV21: bool = True
@@ -70,7 +71,10 @@ async def list_drafts(
     claims: dict[str, Any] = Depends(require_corporate_principal),
 ) -> dict[str, Any]:
     return await workspace.list_corporate_drafts(
-        db, claims, business_id=business_id, allow_fixture=allowFixture
+        db,
+        claims,
+        business_id=business_id,
+        allow_fixture=resolve_allow_fixture(bool(allowFixture)),
     )
 
 
@@ -90,7 +94,7 @@ async def transition_draft(
         target=body.target,
         expected_revision=body.expectedRevision,
         approval_note=body.approvalNote,
-        allow_fixture=body.allowFixture,
+        allow_fixture=resolve_allow_fixture(bool(body.allowFixture)),
     )
 
 
@@ -112,6 +116,6 @@ async def publish_draft(
         node_id=body.nodeId,
         expected_current_version=body.expectedCurrentVersion,
         idempotency_key=body.idempotencyKey,
-        allow_fixture=body.allowFixture,
+        allow_fixture=resolve_allow_fixture(bool(body.allowFixture)),
         seal_v21=body.sealV21,
     )

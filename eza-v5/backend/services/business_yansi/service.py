@@ -156,7 +156,7 @@ async def _sync_knowledge_index(db, versions):
     from backend.services.business_yansi import rag
     await rag.on_versions_changed(db, versions)
 
-async def create_knowledge(db, business_id, user_id, data):
+async def create_knowledge(db, business_id, user_id, data, *, commit: bool = True):
     """Save knowledge into the brand pool.
 
     Product rule: Bilgi Havuzu is brand record-keeping, not a publish workflow.
@@ -164,6 +164,9 @@ async def create_knowledge(db, business_id, user_id, data):
     ranking when public_allowed is true. Older published versions of the same
     item are archived for integrity. public_allowed=false never enters
     published_knowledge / end-user grounding.
+
+    commit=True preserves the legacy public wrapper contract.
+    commit=False flushes only for caller-owned atomic multi-source prepares.
     """
     await access(db,business_id,user_id,'editor')
     item_id=uid(data['itemId']) if data.get('itemId') else uuid.uuid4()
@@ -197,9 +200,13 @@ async def create_knowledge(db, business_id, user_id, data):
     )
     db.add(row)
     affected = [*others, row]
-    await db.commit(); await db.refresh(row)
-    await _sync_knowledge_index(db, affected)
-    await db.refresh(row)
+    if commit:
+        await db.commit(); await db.refresh(row)
+        await _sync_knowledge_index(db, affected)
+        await db.refresh(row)
+    else:
+        await db.flush()
+        await db.refresh(row)
     return row
 
 async def transition_knowledge(db,business_id,user_id,version_id,target,revision):

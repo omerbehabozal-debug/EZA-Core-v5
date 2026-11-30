@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -37,6 +38,8 @@ def _clear_flags(monkeypatch: pytest.MonkeyPatch) -> None:
         act.ADAPTIVE_RETRIEVAL_FLAG,
         act.PERSONAL_CONTINUATION_FLAG,
         act.V21_WRITER_FLAG,
+        act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS,
+        act.BUSINESS_FINAL_UX_ROLLOUT_OWNER_IDS,
     ):
         monkeypatch.delenv(name, raising=False)
 
@@ -52,6 +55,8 @@ def test_all_activation_flags_default_false(monkeypatch: pytest.MonkeyPatch) -> 
         act.ADAPTIVE_RETRIEVAL_FLAG: False,
         act.PERSONAL_CONTINUATION_FLAG: False,
         act.V21_WRITER_FLAG: False,
+        act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS: 0,
+        act.BUSINESS_FINAL_UX_ROLLOUT_OWNER_IDS: 0,
     }
     assert simple.BUSINESS_SIMPLE_CREATION_ENABLED is False
     assert direct.BUSINESS_DIRECT_PUBLICATION_ENABLED is False
@@ -92,6 +97,57 @@ def test_missing_final_ux_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(act.ActivationConfigurationError) as exc:
         act.validate_activation_combination(require_final_ux=True)
     assert exc.value.code == "missing_activation_dependency"
+
+
+def test_per_tenant_final_ux_rollout_allowlists(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_flags(monkeypatch)
+    business_id = "11111111-1111-1111-1111-111111111111"
+    owner_id = "22222222-2222-2222-2222-222222222222"
+    business = SimpleNamespace(
+        id=business_id,
+        owner_id=owner_id,
+        product_kind="business",
+        status="active",
+    )
+    monkeypatch.setenv(act.BUSINESS_SIMPLE_CREATION_FLAG, "true")
+    monkeypatch.setenv(act.BUSINESS_DIRECT_PUBLICATION_FLAG, "true")
+    assert act.business_final_ux_rollout_eligible(business) is False
+    monkeypatch.setenv(act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS, business_id)
+    assert act.business_final_ux_rollout_eligible(business) is True
+    monkeypatch.delenv(act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS, raising=False)
+    monkeypatch.setenv(act.BUSINESS_FINAL_UX_ROLLOUT_OWNER_IDS, owner_id)
+    assert act.business_final_ux_rollout_eligible(business) is True
+
+
+def test_per_tenant_rollout_rejects_unclassified_inactive_or_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    _clear_flags(monkeypatch)
+    monkeypatch.setenv(act.BUSINESS_SIMPLE_CREATION_FLAG, "true")
+    monkeypatch.setenv(act.BUSINESS_DIRECT_PUBLICATION_FLAG, "true")
+    monkeypatch.setenv(
+        act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS,
+        "not-a-uuid",
+    )
+    with pytest.raises(act.ActivationConfigurationError) as exc:
+        act.activation_isolation_snapshot()
+    assert exc.value.flag_name == act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS
+    monkeypatch.setenv(
+        act.BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS,
+        "11111111-1111-1111-1111-111111111111",
+    )
+    unclassified = SimpleNamespace(
+        id="11111111-1111-1111-1111-111111111111",
+        owner_id="22222222-2222-2222-2222-222222222222",
+        product_kind=None,
+        status="active",
+    )
+    inactive = SimpleNamespace(
+        id="11111111-1111-1111-1111-111111111111",
+        owner_id="22222222-2222-2222-2222-222222222222",
+        product_kind="business",
+        status="archived",
+    )
+    assert act.business_final_ux_rollout_eligible(unclassified) is False
+    assert act.business_final_ux_rollout_eligible(inactive) is False
 
 
 def test_v21_writer_gate(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -64,12 +64,16 @@ describe('08A Business final UX activation', () => {
     expect(managerSrc).toContain('BUSINESS_FINAL_NAV');
     expect(managerSrc).toContain('finalUx={finalUx}');
     expect(managerSrc).toContain('resolveBusinessFinalUx');
+    expect(managerSrc).toContain('businessFinalUxEligible');
     expect(previewSrc).toContain('fullscreen');
     expect(previewSrc).toContain('yansi-studio-experience-preview--fullscreen');
     expect(gateSrc).toContain('Marka Oluştur');
     expect(resolveBusinessFinalUx(null)).toBe(false);
-    expect(resolveBusinessFinalUx(null, false)).toBe(false);
-    expect(resolveBusinessFinalUx(null, true)).toBe(false);
+    expect(resolveBusinessFinalUx(null, false, false)).toBe(false);
+    expect(resolveBusinessFinalUx(null, true, false)).toBe(false);
+    expect(resolveBusinessFinalUx(null, true, true)).toBe(true);
+    // Global public env alone must not open final UX without tenant eligibility.
+    expect(resolveBusinessFinalUx(null, true, false)).toBe(false);
   });
 
   it('keeps personal continuation attribution component available', () => {

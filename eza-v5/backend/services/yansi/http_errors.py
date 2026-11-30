@@ -6,6 +6,7 @@ from fastapi import HTTPException
 from backend.services.yansi.conversation_draft_v2 import ConversationDraftV2Error
 from backend.services.yansi.publish_conversation_v2 import ConversationPublishV2Error
 from backend.services.yansi.publish_image_v2 import ImagePublishV2Error
+from backend.services.yansi.publish_target import PublishTargetValidationError
 from backend.services.yansi.publication_context import PublicationContextError
 from backend.services.yansi.public_projection import PublicProjectionError
 from backend.services.yansi.public_read import PublicReadError
@@ -71,6 +72,22 @@ _PUBLISH_STATUS = {
     "studio_insufficient_sources": 422,
     "studio_curiosity_mismatch": 422,
     "studio_turn_order_invalid": 422,
+    "business_final_ux_rollout_ineligible": 403,
+    "invalid_activation_configuration": 503,
+    "business_requires_direct_adapter": 403,
+    "business_requires_direct_adapter_or_v21_policy": 403,
+    "business_direct_workflow_required": 409,
+    "business_flexible_policy_required": 409,
+    "corporate_requires_reviewed_adapter": 403,
+    "corporate_image_reviewed_not_implemented": 403,
+    "corporate_strict_policy_required": 409,
+    "v21_writer_required_for_business_flexible": 403,
+    "expected_draft_revision_required": 422,
+    "direct_publish_idempotency_conflict": 409,
+    "invalid_publish_target": 422,
+    "invalid_publication_slug": 422,
+    "invalid_publication_node_id": 422,
+    "invalid_expected_current_version": 422,
 }
 
 _READ_STATUS = {
@@ -90,10 +107,15 @@ _READ_STATUS = {
 def raise_publish_http(exc: BaseException) -> None:
     if isinstance(
         exc,
-        (ImagePublishV2Error, ConversationPublishV2Error, ConversationDraftV2Error),
+        (
+            ImagePublishV2Error,
+            ConversationPublishV2Error,
+            ConversationDraftV2Error,
+            PublishTargetValidationError,
+        ),
     ):
         raise HTTPException(
-            _PUBLISH_STATUS.get(exc.code, 400),
+            _PUBLISH_STATUS.get(exc.code, 422 if isinstance(exc, PublishTargetValidationError) else 400),
             detail={"code": exc.code},
         ) from exc
     if isinstance(exc, (PublicationContextError, PublicProjectionError, PublicReadError)):

@@ -10,7 +10,7 @@ import uuid
 from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 from backend.auth.deps import get_current_user
 from backend.auth.mirror_entitlement import optional_mirror_authenticated_user
@@ -34,6 +34,7 @@ from backend.services.yansi.continuation_v2 import (
     bind_yansi_v2_history,
     reject_client_overrides,
 )
+from backend.services.business_activation import resolve_allow_fixture
 from backend.services.yansi.http_errors import raise_draft_http, raise_publish_http, raise_read_http
 from backend.services.yansi.public_read import PublicReadError, read_public_v2_publication
 from backend.services.yansi.publish_conversation_v2 import (
@@ -41,6 +42,7 @@ from backend.services.yansi.publish_conversation_v2 import (
     publish_approved_conversation_v2,
 )
 from backend.services.yansi.publish_image_v2 import ImagePublishV2Error, publish_single_image_grounded_v2
+from backend.services.yansi.publish_target import PublishTargetValidationError
 
 # Public continuation history cap (Stage 04E) — prevents unbounded abuse payloads.
 _V2_PUBLIC_ANSWER_HISTORY_MAX = 24
@@ -89,14 +91,14 @@ class ConversationTurnBody(Body):
 
 class ImagePublishV2Body(Body):
     assetId: uuid.UUID
-    expectedAssetRevision: int = Field(..., ge=0)
+    expectedAssetRevision: StrictInt = Field(..., ge=0)
     title: str = Field(..., min_length=1, max_length=200)
     description: Optional[str] = Field(None, max_length=8000)
     knowledgeNotes: Optional[list[str]] = Field(None, max_length=8)
     knowledgeSources: Optional[list[KnowledgeSourcePin]] = Field(None, max_length=32)
-    slug: Optional[str] = Field(None, max_length=80)
+    slug: Optional[str] = Field(None, max_length=64)
     nodeId: Optional[uuid.UUID] = None
-    expectedCurrentVersion: Optional[int] = Field(None, ge=0)
+    expectedCurrentVersion: Optional[StrictInt] = Field(None, ge=0)
     idempotencyKey: Optional[str] = Field(None, min_length=1, max_length=128)
     approvalNote: Optional[str] = Field(None, max_length=500)
 
@@ -193,10 +195,10 @@ class ConversationDraftTransitionBody(Body):
 
 
 class ConversationPublishBody(Body):
-    expectedDraftRevision: int = Field(..., ge=1)
-    slug: Optional[str] = Field(None, max_length=80)
+    expectedDraftRevision: StrictInt = Field(..., ge=1)
+    slug: Optional[str] = Field(None, max_length=64)
     nodeId: Optional[uuid.UUID] = None
-    expectedCurrentVersion: Optional[int] = Field(None, ge=0)
+    expectedCurrentVersion: Optional[StrictInt] = Field(None, ge=0)
     idempotencyKey: Optional[str] = Field(None, min_length=1, max_length=128)
 
 
@@ -286,7 +288,7 @@ async def publish_image_v2(
             idempotency_key=body.idempotencyKey,
             approval_note=body.approvalNote,
         )
-    except ImagePublishV2Error as exc:
+    except (ImagePublishV2Error, PublishTargetValidationError) as exc:
         raise_publish_http(exc)
 
 
@@ -446,13 +448,17 @@ async def publish_conversation_draft(
             expected_current_version=body.expectedCurrentVersion,
             idempotency_key=body.idempotencyKey,
         )
-    except (ConversationPublishV2Error, conv_drafts.ConversationDraftV2Error) as exc:
+    except (
+        ConversationPublishV2Error,
+        conv_drafts.ConversationDraftV2Error,
+        PublishTargetValidationError,
+    ) as exc:
         raise_publish_http(exc)
 
 
 class ConversationProposalApplyBody(Body):
     draftId: Optional[uuid.UUID] = None
-    expectedRevision: Optional[int] = Field(None, ge=1)
+    expectedRevision: Optional[StrictInt] = Field(None, ge=1)
 
 
 @router.post("/{business_id}/v2/ai/conversation-proposals")
@@ -725,15 +731,30 @@ async def public_answer_v2(
     }:
         public_reason = status
 
+    # Public-safe structured attribution — never private locators / provider guts.
+    from backend.services.yansi.personal_continuation import _public_safe_answer_payload
+
+    safe = _public_safe_answer_payload(result if isinstance(result, dict) else {})
+    ctx = getattr(bound, "_grounded_context", None)
+    sealed_mode = (
+        safe.get("answerPolicyMode")
+        or getattr(ctx, "answer_policy_mode", None)
+        or result.get("answerPolicyMode")
+    )
     return {
         "status": status,
         "assistant_answer": result.get("assistant_answer"),
         # display_sources=[] is valid — never fall back to internal sources.
         "sources": list(result.get("display_sources") or []),
-        "yansi_v2_grounded": True,
+        "yansi_v2_grounded": bool(
+            result.get("yansi_v2_grounded", sealed_mode in {None, "strict_grounded"})
+        ),
         "publicationVersion": bound.publication_version,
         "slug": bound.slug,
         "reason": public_reason,
+        "answerPolicyMode": sealed_mode,
+        "segments": safe.get("segments"),
+        "attributions": safe.get("attributions"),
     }
 
 
@@ -774,13 +795,14 @@ async def personal_continuation_resume(
     """Create or resume an owned personal continuation thread (idempotent)."""
     from backend.services.yansi import personal_continuation as pc
 
+    fixture = resolve_allow_fixture(bool(body.allowFixture))
     try:
         return await pc.create_or_resume_continuation_thread(
             db,
             claims,
             slug=slug,
             publication_version=body.publicationVersion,
-            allow_fixture=bool(body.allowFixture),
+            allow_fixture=fixture,
         )
     except Exception as exc:
         _map_personal_errors(exc)
@@ -801,7 +823,7 @@ async def personal_continuation_history(
             db,
             claims,
             conversation_id=conversation_id,
-            allow_fixture=bool(allowFixture),
+            allow_fixture=resolve_allow_fixture(bool(allowFixture)),
         )
     except Exception as exc:
         _map_personal_errors(exc)
@@ -822,7 +844,7 @@ async def personal_continuation_delete(
             db,
             claims,
             conversation_id=conversation_id,
-            allow_fixture=bool(allowFixture),
+            allow_fixture=resolve_allow_fixture(bool(allowFixture)),
         )
     except Exception as exc:
         _map_personal_errors(exc)
@@ -846,6 +868,7 @@ async def personal_continuation_answer(
     except ContinuationV2Error as exc:
         _map_extra_errors(exc)
 
+    fixture = resolve_allow_fixture(bool(body.allowFixture))
     try:
         return await pc.answer_and_persist_continuation(
             db,
@@ -856,9 +879,9 @@ async def personal_continuation_answer(
             client_user_message_id=body.clientUserMessageId,
             client_assistant_message_id=body.clientAssistantMessageId,
             client_operation_id=body.clientOperationId,
-            allow_fixture=bool(body.allowFixture),
-            allow_flexible_fixture=bool(body.allowFixture),
-            allow_adaptive_fixture=bool(body.allowFixture),
+            allow_fixture=fixture,
+            allow_flexible_fixture=fixture,
+            allow_adaptive_fixture=fixture,
             provider=_default_provider,
             lexical_only=True,
             enforce_live_answer_budget=True,

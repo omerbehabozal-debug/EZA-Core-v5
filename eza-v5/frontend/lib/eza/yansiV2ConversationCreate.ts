@@ -385,6 +385,10 @@ export function conversationErrorMessage(error: { code?: string; message?: strin
     studio_timeout: 'AI üretimi zaman aşımına uğradı. Kaynaklarınız duruyor; tekrar deneyebilirsiniz.',
     studio_provider_failed: 'AI sağlayıcısında geçici bir sorun oluştu. Tekrar deneyin.',
     studio_business_budget_exceeded: 'Günlük AI bütçesi doldu. Elle yazabilir veya yarın tekrar deneyebilirsiniz.',
+    external_https_video_publish_disabled:
+      'Harici HTTPS video ile yeni yayın beta kapsamında desteklenmiyor. Görsel yayın kullanın; mevcut mühürlü yayınlar değişmez.',
+    video_media_https_required:
+      'Harici HTTPS video ile yeni yayın beta kapsamında desteklenmiyor. Görsel yayın kullanın.',
   };
   if (code && map[code]) return map[code];
   if (error instanceof Error) return error.message;

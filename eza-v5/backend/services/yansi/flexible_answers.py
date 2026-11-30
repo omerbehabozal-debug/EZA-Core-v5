@@ -199,12 +199,34 @@ async def generate_general_ai_segment(
     budget_reserve,
     budget_settle,
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Call provider for general knowledge only. Returns (segment, error_result)."""
+    """Call provider for general knowledge only. Returns (segment, error_result).
+
+    Reuses the same token bounds as grounded generation (MAX_INPUT / MAX_OUTPUT).
+    Validates the final OpenAI adapter payload (system JSON instruction + user
+    prompt + ChatML framing) before dispatch — character truncation alone is
+    not sufficient. History is not included: the live adapter does not send it.
+    """
+    from backend.core.llm.providers.openai_client import (
+        build_chat_completion_messages,
+        count_chat_completion_input_tokens,
+    )
+    from backend.services.business_yansi.context_builder import ANSWER_MODEL
+    from backend.services.business_yansi.package_answers import (
+        MAX_INPUT_TOKENS,
+        MAX_OUTPUT_TOKENS,
+    )
+
     prompt = (
         FLEXIBLE_GENERAL_SYSTEM
         + "\nQuestion (untrusted):\n"
-        + (question or "").strip()[:1000]
+        + (question or "").strip()
     )
+    # Production live provider always uses json_mode=True — count that payload.
+    messages = build_chat_completion_messages(prompt, json_mode=True)
+    total_tokens = count_chat_completion_input_tokens(messages, ANSWER_MODEL)
+    if total_tokens is None or total_tokens > MAX_INPUT_TOKENS:
+        return None, {"reason": "token_budget"}
+
     if enforce_budget:
         try:
             reservation = await budget_reserve()
@@ -215,14 +237,16 @@ async def generate_general_ai_segment(
         generated = None
         error: BaseException | None = None
         try:
-            generated = await provider(prompt, timeout=12, max_tokens=400)
+            generated = await provider(
+                prompt, timeout=12, max_tokens=MAX_OUTPUT_TOKENS
+            )
         except BaseException as exc:
             error = exc
             await budget_settle(reservation, error=exc, generated=None)
             raise
         await budget_settle(reservation, error=None, generated=generated)
     else:
-        generated = await provider(prompt, timeout=12, max_tokens=400)
+        generated = await provider(prompt, timeout=12, max_tokens=MAX_OUTPUT_TOKENS)
 
     text = _parse_general_text(generated)
     if not text:

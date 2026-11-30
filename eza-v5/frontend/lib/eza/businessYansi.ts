@@ -1,7 +1,18 @@
 import { getApiUrl } from '@/lib/apiUrl';
 import { getAuthToken } from '@/lib/eza/authTokenStore';
 
-export type Business = { id: string; name: string; slug: string; description: string; logo_url: string | null; verified: boolean; official: boolean; status: string; updated_at?: string | null };
+export type Business = {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  logo_url: string | null;
+  verified: boolean;
+  official: boolean;
+  status: string;
+  businessFinalUxEligible?: boolean;
+  updated_at?: string | null;
+};
 export type BrandAssetLink = {
   id: string;
   item_id: string;

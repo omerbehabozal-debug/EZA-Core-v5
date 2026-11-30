@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import hashlib
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
 from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from backend.auth.identity_realm import REALM_CORPORATE, REALM_PLATFORM, normalize_identity_realm
 from backend.core.schemas.standalone_conversations import (
@@ -55,6 +57,9 @@ EXEC_PENDING = "pending"
 EXEC_COMPLETED = "completed"
 EXEC_FAILED = "failed"
 EXEC_UNCERTAIN = "uncertain"
+
+# Bounded reclaim window for abandoned pending claims (worker crash / lost response).
+PENDING_STALE_SECONDS = 90
 
 
 class PersonalContinuationError(ValueError):
@@ -158,6 +163,253 @@ def _public_safe_answer_payload(result: dict[str, Any]) -> dict[str, Any]:
 
 def _fail(code: str, status: int = 409) -> None:
     raise HTTPException(status_code=status, detail={"code": code})
+
+
+def _question_sha256(question: str) -> str:
+    return hashlib.sha256(question.encode("utf-8")).hexdigest()
+
+
+def build_operation_identity(
+    *,
+    user_id: UUID | str,
+    conversation_id: UUID | str,
+    publication_version: int,
+    contract_hash: str,
+    user_message_id: str,
+    assistant_message_id: str,
+    question: str,
+    operation_id: str,
+) -> dict[str, Any]:
+    """Immutable binding for one logical personal-continuation operation."""
+    return {
+        "userId": str(user_id),
+        "conversationId": str(conversation_id),
+        "publicationVersion": int(publication_version),
+        "contractHash": str(contract_hash).lower(),
+        "userMessageId": str(user_message_id).strip(),
+        "assistantMessageId": str(assistant_message_id).strip(),
+        "questionSha256": _question_sha256(question),
+        "operationId": str(operation_id).strip(),
+    }
+
+
+def _identity_conflict(existing: dict[str, Any] | None, expected: dict[str, Any]) -> str | None:
+    """Return a conflict code when a durable identity disagrees with this request."""
+    if not isinstance(existing, dict):
+        return None
+    checks = (
+        ("userId", "operation_user_conflict"),
+        ("conversationId", "operation_conversation_conflict"),
+        ("publicationVersion", "operation_publication_conflict"),
+        ("contractHash", "operation_contract_conflict"),
+        ("userMessageId", "operation_user_message_conflict"),
+        ("assistantMessageId", "operation_assistant_message_conflict"),
+        ("questionSha256", "operation_question_conflict"),
+        ("operationId", "operation_id_conflict"),
+    )
+    for key, code in checks:
+        left = existing.get(key)
+        right = expected.get(key)
+        if left is None or right is None:
+            continue
+        if key == "publicationVersion":
+            try:
+                if int(left) != int(right):
+                    return code
+            except (TypeError, ValueError):
+                return code
+            continue
+        # Message / operation identifiers are exact (DB identity semantics).
+        if key in {
+            "userMessageId",
+            "assistantMessageId",
+            "operationId",
+            "userId",
+            "conversationId",
+        }:
+            if str(left) != str(right):
+                return code
+            continue
+        # Hashes remain case-insensitive.
+        if str(left).strip().lower() != str(right).strip().lower():
+            return code
+    return None
+
+
+def _explicitly_undispatched(execution: dict[str, Any]) -> bool:
+    """Only an explicit False dispatchBoundary may be safely reclaimed."""
+    return execution.get("dispatchBoundary") is False
+
+
+def _dispatch_marker_missing(execution: dict[str, Any]) -> bool:
+    return "dispatchBoundary" not in execution
+
+
+async def _cas_claim_transition(
+    db: AsyncSession,
+    *,
+    message_id: UUID,
+    expect_claim_token: str | None,
+    expect_state: str | None,
+    expect_dispatch_boundary: bool | None,
+    patch: dict[str, Any],
+) -> bool:
+    """Atomically update claim execution when expected token/state/marker match.
+
+    Locks the message row (FOR UPDATE), re-checks expectations at the write
+    boundary, applies ``patch`` into execution metadata, and commits.
+    Returns False when the compare fails (another worker won).
+    """
+    row = await db.scalar(
+        select(StandaloneConversationMessage)
+        .where(StandaloneConversationMessage.id == message_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return False
+    # Force a DB round-trip so another session's commit is visible at the write boundary.
+    await db.refresh(row, with_for_update=True)
+    meta = dict(row.message_metadata) if isinstance(row.message_metadata, dict) else {}
+    execution = dict(meta.get("execution") or {})
+    if expect_claim_token is not None and execution.get("claimToken") != expect_claim_token:
+        await db.rollback()
+        return False
+    if expect_state is not None and execution.get("state") != expect_state:
+        await db.rollback()
+        return False
+    if expect_dispatch_boundary is not None:
+        if execution.get("dispatchBoundary") is not expect_dispatch_boundary:
+            await db.rollback()
+            return False
+    execution.update(patch)
+    if "claimToken" in patch:
+        execution["claimToken"] = patch["claimToken"]
+    row.message_metadata = {**meta, "execution": execution}
+    flag_modified(row, "message_metadata")
+    if isinstance(patch.get("_content"), str):
+        row.content = patch["_content"]
+    await db.commit()
+    return True
+
+
+async def _load_message_execution_snapshot(
+    db: AsyncSession,
+    message_id: UUID,
+) -> dict[str, Any] | None:
+    """Reload authoritative message state after a rollback-producing CAS miss.
+
+    Never read attributes from an expired ORM instance — always issue a fresh
+    async SELECT and copy immutable scalars into a plain dict.
+    """
+    row = await db.scalar(
+        select(StandaloneConversationMessage)
+        .where(StandaloneConversationMessage.id == message_id)
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    meta = dict(row.message_metadata) if isinstance(row.message_metadata, dict) else {}
+    execution = dict(meta.get("execution") or {})
+    return {
+        "id": row.id,
+        "content": str(row.content or ""),
+        "client_message_id": row.client_message_id,
+        "execution": execution,
+    }
+
+
+def _controlled_operation_response(
+    *,
+    snapshot: dict[str, Any] | None,
+    conversation_id: UUID,
+    binding: dict[str, Any],
+    user_mid: str,
+    asst_mid: str,
+    op_id: str,
+) -> dict[str, Any]:
+    """Build a controlled idempotent response from a fresh snapshot (no ORM)."""
+    execution = (
+        snapshot.get("execution") if isinstance(snapshot, dict) else None
+    ) or {}
+    state = str(execution.get("state") or EXEC_PENDING)
+    content = ""
+    if isinstance(snapshot, dict):
+        content = str(snapshot.get("content") or "")
+    payload = execution.get("payload")
+    if state == EXEC_COMPLETED:
+        answer = payload if isinstance(payload, dict) else {
+            "status": execution.get("status") or "answered",
+            "assistantAnswer": content or "Yanıt alındı.",
+        }
+    elif state == EXEC_FAILED:
+        answer = payload if isinstance(payload, dict) else {
+            "status": execution.get("status") or "failed",
+            "assistantAnswer": content or "Yanıt oluşturulamadı.",
+        }
+    elif state == EXEC_UNCERTAIN:
+        answer = {
+            "status": execution.get("status") or "provider_uncertain",
+            "assistantAnswer": content or "Yanıt belirsiz kaldı.",
+        }
+    else:
+        state = EXEC_PENDING
+        answer = {
+            "status": "pending",
+            "assistantAnswer": content or "Yanıt hazırlanıyor…",
+        }
+    return {
+        "idempotent": True,
+        "conversationId": str(conversation_id),
+        "binding": binding,
+        "userMessageId": user_mid,
+        "assistantMessageId": asst_mid,
+        "operationId": op_id,
+        "executionState": state,
+        "answer": answer,
+        "activation": activation_isolation_snapshot(),
+    }
+
+
+async def _response_after_lost_claim(
+    db: AsyncSession,
+    *,
+    message_id: UUID | None,
+    conversation_id: UUID,
+    binding: dict[str, Any],
+    user_mid: str,
+    asst_mid: str,
+    op_id: str,
+) -> dict[str, Any]:
+    """After a failed CAS / claim-lost path: reload and return controlled result."""
+    snapshot = None
+    if message_id is not None:
+        snapshot = await _load_message_execution_snapshot(db, message_id)
+    return _controlled_operation_response(
+        snapshot=snapshot,
+        conversation_id=conversation_id,
+        binding=binding,
+        user_mid=user_mid,
+        asst_mid=asst_mid,
+        op_id=op_id,
+    )
+
+
+def _pending_is_stale(execution: dict[str, Any], row: StandaloneConversationMessage) -> bool:
+    raw = execution.get("pendingSince") or getattr(row, "created_at", None)
+    if raw is None:
+        return False
+    if isinstance(raw, datetime):
+        started = raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    else:
+        try:
+            started = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+            if started.tzinfo is None:
+                started = started.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+    age = (datetime.now(timezone.utc) - started).total_seconds()
+    return age >= PENDING_STALE_SECONDS
 
 
 async def _require_platform_principal(db: AsyncSession, claims: dict[str, Any]) -> User:
@@ -331,6 +583,9 @@ async def get_continuation_history(
             "createdAt": msg.created_at.isoformat() if msg.created_at else None,
             "executionState": execution.get("state"),
             "answerStatus": execution.get("status"),
+            "operationId": execution.get("operationId"),
+            "identity": execution.get("identity"),
+            "dispatchBoundary": execution.get("dispatchBoundary"),
             "segments": (payload or {}).get("segments"),
             "attributions": (payload or {}).get("attributions"),
             "displaySources": (payload or {}).get("displaySources"),
@@ -374,24 +629,44 @@ async def _update_assistant_execution(
     operation_id: str,
     status: str | None,
     payload: dict[str, Any] | None,
+    claim_token: str | None = None,
+    expect_state: str | None = EXEC_PENDING,
 ) -> StandaloneConversationMessageDTO:
-    """Finalize a pending assistant claim without inserting a duplicate row."""
+    """Finalize a pending assistant claim via locked compare-and-set."""
     if message_id is None:
         raise PersonalContinuationError("execution_claim_missing", 409)
-    # Re-load by id — provider path may expire ORM state / open nested commits.
-    row = await db.get(StandaloneConversationMessage, message_id)
+    row = await db.scalar(
+        select(StandaloneConversationMessage)
+        .where(StandaloneConversationMessage.id == message_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
     if row is None:
         raise PersonalContinuationError("execution_claim_missing", 409)
+    await db.refresh(row, with_for_update=True)
     meta = row.message_metadata if isinstance(row.message_metadata, dict) else {}
     execution = dict(meta.get("execution") or {})
+    if claim_token is not None and execution.get("claimToken") != claim_token:
+        await db.rollback()
+        raise PersonalContinuationError("execution_claim_lost", 409)
+    if expect_state is not None and execution.get("state") != expect_state:
+        # Already finalized by another worker — treat as lost claim.
+        await db.rollback()
+        raise PersonalContinuationError("execution_claim_lost", 409)
+    prior_identity = execution.get("identity")
     execution.update({
         "state": state,
         "operationId": operation_id,
         "status": status,
         "payload": payload,
     })
+    if isinstance(prior_identity, dict):
+        execution["identity"] = prior_identity
+    if claim_token is not None:
+        execution["claimToken"] = claim_token
     row.content = content
     row.message_metadata = {**meta, "execution": execution}
+    flag_modified(row, "message_metadata")
     await db.commit()
     await db.refresh(row)
     created = row.created_at.isoformat() if row.created_at else ""
@@ -472,6 +747,8 @@ async def answer_and_persist_continuation(
     asst_mid = (client_assistant_message_id or "").strip()
     if not user_mid or not asst_mid:
         _fail("client_message_id_required", 400)
+    if user_mid == asst_mid:
+        _fail("operation_message_id_collision", 409)
     op_id = (client_operation_id or "").strip() or hashlib.sha256(
         f"{user_mid}:{asst_mid}".encode("utf-8")
     ).hexdigest()[:32]
@@ -485,75 +762,258 @@ async def answer_and_persist_continuation(
     )
     conversation_id = UUID(str(resumed["thread"]["id"]))
     binding = resumed["binding"]
+    identity = build_operation_identity(
+        user_id=user_id,
+        conversation_id=conversation_id,
+        publication_version=int(publication_version),
+        contract_hash=str(binding["contractHash"]),
+        user_message_id=user_mid,
+        assistant_message_id=asst_mid,
+        question=q,
+        operation_id=op_id,
+    )
 
-    # Idempotent assistant short-circuit (any prior execution claim).
-    prior_asst = await db.scalar(
-        select(StandaloneConversationMessage).where(
-            StandaloneConversationMessage.conversation_id == conversation_id,
-            StandaloneConversationMessage.client_message_id == asst_mid,
+    # Conversation-scoped lock: operation-id conflict check is atomic with claim insert.
+    conv_row = await db.scalar(
+        select(StandaloneConversation)
+        .where(
+            StandaloneConversation.id == conversation_id,
+            StandaloneConversation.user_id == user_id,
+            StandaloneConversation.deleted_at.is_(None),
         )
+        .with_for_update()
+    )
+    if conv_row is None:
+        _fail("conversation_not_found", 404)
+
+    prior_rows = list(
+        (
+            await db.execute(
+                select(StandaloneConversationMessage)
+                .where(StandaloneConversationMessage.conversation_id == conversation_id)
+                .order_by(StandaloneConversationMessage.sequence.asc())
+            )
+        ).scalars().all()
+    )
+    for row in prior_rows:
+        meta = row.message_metadata if isinstance(row.message_metadata, dict) else {}
+        execution = meta.get("execution") if isinstance(meta.get("execution"), dict) else {}
+        prior_identity = execution.get("identity") if isinstance(execution.get("identity"), dict) else None
+        if prior_identity and str(prior_identity.get("operationId") or "") == op_id:
+            conflict = _identity_conflict(prior_identity, identity)
+            if conflict:
+                _fail(conflict, 409)
+
+    prior_asst = next(
+        (r for r in prior_rows if r.client_message_id == asst_mid and r.role == "assistant"),
+        None,
     )
     if prior_asst is not None:
         meta = prior_asst.message_metadata if isinstance(prior_asst.message_metadata, dict) else {}
         execution = meta.get("execution") if isinstance(meta.get("execution"), dict) else {}
         state = execution.get("state") or EXEC_COMPLETED
-        # Pending/uncertain: do not auto-dispatch another paid provider call.
-        return {
-            "idempotent": True,
-            "conversationId": str(conversation_id),
-            "binding": binding,
-            "userMessageId": user_mid,
-            "assistantMessageId": asst_mid,
-            "executionState": state,
-            "answer": execution.get("payload") or {
-                "status": execution.get("status") or "answered",
-                "assistantAnswer": prior_asst.content,
-            },
-            "activation": activation_isolation_snapshot(),
-        }
-
-    # Persist user message first (idempotent), commit, release locks.
-    user_dto = await append_standalone_message(
-        db,
-        user_id=user_id,
-        conversation_id=conversation_id,
-        body=StandaloneConversationMessageCreate(
-            clientMessageId=user_mid,
-            role="user",
-            content=q[:8000],
-            metadata={"execution": {"state": EXEC_COMPLETED, "operationId": op_id}},
-        ),
-    )
-
-    # Durable atomic execution claim BEFORE provider dispatch.
-    # Unique (conversation_id, client_message_id) + claimToken ownership.
-    claim_token = uuid.uuid4().hex
-    claim = await append_standalone_message(
-        db,
-        user_id=user_id,
-        conversation_id=conversation_id,
-        body=StandaloneConversationMessageCreate(
-            clientMessageId=asst_mid,
-            role="assistant",
-            content="…",
-            metadata={
-                "execution": {
-                    "state": EXEC_PENDING,
+        prior_identity = execution.get("identity") if isinstance(execution.get("identity"), dict) else None
+        conflict = _identity_conflict(prior_identity, identity)
+        if conflict:
+            _fail(conflict, 409)
+        prior_op = str(execution.get("operationId") or "")
+        if state in {EXEC_COMPLETED, EXEC_FAILED, EXEC_UNCERTAIN}:
+            # Same logical operation → idempotent replay; otherwise ID is occupied.
+            same_op = prior_op == op_id or (
+                isinstance(prior_identity, dict)
+                and str(prior_identity.get("operationId") or "") == op_id
+                and _identity_conflict(prior_identity, identity) is None
+            )
+            if not same_op:
+                _fail("operation_assistant_message_conflict", 409)
+            return {
+                "idempotent": True,
+                "conversationId": str(conversation_id),
+                "binding": binding,
+                "userMessageId": user_mid,
+                "assistantMessageId": asst_mid,
+                "operationId": op_id,
+                "executionState": state,
+                "answer": execution.get("payload") or {
+                    "status": execution.get("status") or "answered",
+                    "assistantAnswer": prior_asst.content,
+                },
+                "activation": activation_isolation_snapshot(),
+            }
+        if state == EXEC_PENDING and not _pending_is_stale(execution, prior_asst):
+            return {
+                "idempotent": True,
+                "conversationId": str(conversation_id),
+                "binding": binding,
+                "userMessageId": user_mid,
+                "assistantMessageId": asst_mid,
+                "operationId": op_id,
+                "executionState": EXEC_PENDING,
+                "answer": execution.get("payload") or {
+                    "status": "pending",
+                    "assistantAnswer": prior_asst.content or "Yanıt hazırlanıyor…",
+                },
+                "activation": activation_isolation_snapshot(),
+            }
+        # Historical pending without an explicit dispatch marker → uncertain.
+        # Stale pending after dispatch boundary → uncertain. Never redispatch.
+        if state == EXEC_PENDING and _pending_is_stale(execution, prior_asst):
+            if (
+                _dispatch_marker_missing(execution)
+                or bool(execution.get("dispatchBoundary"))
+            ):
+                await _update_assistant_execution(
+                    db,
+                    message_id=prior_asst.id,
+                    content="Yanıt belirsiz kaldı.",
+                    state=EXEC_UNCERTAIN,
+                    operation_id=op_id,
+                    status="provider_uncertain",
+                    payload=None,
+                    claim_token=execution.get("claimToken"),
+                )
+                return {
+                    "idempotent": True,
+                    "conversationId": str(conversation_id),
+                    "binding": binding,
+                    "userMessageId": user_mid,
+                    "assistantMessageId": asst_mid,
                     "operationId": op_id,
-                    "claimToken": claim_token,
+                    "executionState": EXEC_UNCERTAIN,
+                    "answer": {
+                        "status": "provider_uncertain",
+                        "assistantAnswer": "Yanıt belirsiz kaldı.",
+                    },
+                    "activation": activation_isolation_snapshot(),
                 }
-            },
-        ),
+        # Stale pending with explicit dispatchBoundary=False may be reclaimed below.
+
+    prior_user = next(
+        (r for r in prior_rows if r.client_message_id == user_mid and r.role == "user"),
+        None,
     )
+    if prior_user is not None:
+        if str(prior_user.content or "").strip() != q[:8000]:
+            _fail("operation_question_conflict", 409)
+        user_meta = prior_user.message_metadata if isinstance(prior_user.message_metadata, dict) else {}
+        user_exec = user_meta.get("execution") if isinstance(user_meta.get("execution"), dict) else {}
+        user_identity = user_exec.get("identity") if isinstance(user_exec.get("identity"), dict) else None
+        conflict = _identity_conflict(user_identity, identity)
+        if conflict:
+            _fail(conflict, 409)
+
+    # Cross-role occupancy: message ids must not collide with any other role.
+    for row in prior_rows:
+        if row.client_message_id == user_mid and row.role != "user":
+            _fail("client_message_id_role_conflict", 409)
+        if row.client_message_id == asst_mid and row.role != "assistant":
+            _fail("client_message_id_role_conflict", 409)
+
+    pending_since = datetime.now(timezone.utc).isoformat()
+    claim_token = uuid.uuid4().hex
+    creating_new_claim = prior_asst is None
+    try:
+        if creating_new_claim:
+            # Atomic: user + assistant claim in one transaction (no mid-insert commit).
+            user_dto = await append_standalone_message(
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                body=StandaloneConversationMessageCreate(
+                    clientMessageId=user_mid,
+                    role="user",
+                    content=q[:8000],
+                    metadata={
+                        "execution": {
+                            "state": EXEC_COMPLETED,
+                            "operationId": op_id,
+                            "identity": identity,
+                        }
+                    },
+                ),
+                commit=False,
+            )
+            claim = await append_standalone_message(
+                db,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                body=StandaloneConversationMessageCreate(
+                    clientMessageId=asst_mid,
+                    role="assistant",
+                    content="…",
+                    metadata={
+                        "execution": {
+                            "state": EXEC_PENDING,
+                            "operationId": op_id,
+                            "claimToken": claim_token,
+                            "pendingSince": pending_since,
+                            "dispatchBoundary": False,
+                            "identity": identity,
+                        }
+                    },
+                ),
+                commit=False,
+            )
+            await db.commit()
+        else:
+            # Existing user/assistant rows — reclaim path below; keep user dto shape.
+            if prior_user is None:
+                user_dto = await append_standalone_message(
+                    db,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    body=StandaloneConversationMessageCreate(
+                        clientMessageId=user_mid,
+                        role="user",
+                        content=q[:8000],
+                        metadata={
+                            "execution": {
+                                "state": EXEC_COMPLETED,
+                                "operationId": op_id,
+                                "identity": identity,
+                            }
+                        },
+                    ),
+                    commit=False,
+                )
+                await db.commit()
+            else:
+                user_dto = StandaloneConversationMessageDTO(
+                    id=str(prior_user.id),
+                    clientMessageId=prior_user.client_message_id,
+                    role=prior_user.role,  # type: ignore[arg-type]
+                    content=prior_user.content,
+                    sequence=int(prior_user.sequence),
+                    createdAt=(
+                        prior_user.created_at.isoformat() if prior_user.created_at else ""
+                    ),
+                )
+    except Exception:
+        await db.rollback()
+        raise
+
     raw_claim = await db.scalar(
         select(StandaloneConversationMessage).where(
             StandaloneConversationMessage.conversation_id == conversation_id,
             StandaloneConversationMessage.client_message_id == asst_mid,
         )
     )
+    # Immutable identifiers captured before any rollback-producing helper.
+    claim_row_id: UUID | None = (
+        UUID(str(raw_claim.id)) if raw_claim is not None else None
+    )
+    claim_content_snapshot = (
+        str(raw_claim.content or "") if raw_claim is not None else ""
+    )
     claim_meta: dict[str, Any] = {}
     if raw_claim is not None and isinstance(raw_claim.message_metadata, dict):
-        claim_meta = raw_claim.message_metadata.get("execution") or {}
+        claim_meta = dict(raw_claim.message_metadata.get("execution") or {})
+    claim_identity = (
+        claim_meta.get("identity") if isinstance(claim_meta.get("identity"), dict) else None
+    )
+    conflict = _identity_conflict(claim_identity, identity)
+    if conflict:
+        _fail(conflict, 409)
     if claim_meta.get("state") in {EXEC_COMPLETED, EXEC_FAILED, EXEC_UNCERTAIN}:
         return {
             "idempotent": True,
@@ -561,30 +1021,132 @@ async def answer_and_persist_continuation(
             "binding": binding,
             "userMessageId": user_mid,
             "assistantMessageId": asst_mid,
+            "operationId": op_id,
             "executionState": claim_meta.get("state"),
             "answer": claim_meta.get("payload") or {
                 "status": claim_meta.get("status") or "answered",
-                "assistantAnswer": (raw_claim.content if raw_claim else claim.content),
+                "assistantAnswer": claim_content_snapshot or "Yanıt alındı.",
             },
             "activation": activation_isolation_snapshot(),
         }
-    # Lost the insert race — another worker holds pending/completed claim.
     if claim_meta.get("claimToken") != claim_token:
-        return {
-            "idempotent": True,
-            "conversationId": str(conversation_id),
-            "binding": binding,
-            "userMessageId": user_mid,
-            "assistantMessageId": asst_mid,
-            "executionState": claim_meta.get("state") or EXEC_PENDING,
-            "answer": claim_meta.get("payload") or {
-                "status": claim_meta.get("status") or "pending",
-                "assistantAnswer": (raw_claim.content if raw_claim else "Yanıt hazırlanıyor…"),
-            },
-            "activation": activation_isolation_snapshot(),
-        }
+        if (
+            claim_meta.get("state") == EXEC_PENDING
+            and claim_row_id is not None
+            and raw_claim is not None
+            and _pending_is_stale(claim_meta, raw_claim)
+            and _explicitly_undispatched(claim_meta)
+        ):
+            old_token = claim_meta.get("claimToken")
+            won = await _cas_claim_transition(
+                db,
+                message_id=claim_row_id,
+                expect_claim_token=str(old_token) if old_token else None,
+                expect_state=EXEC_PENDING,
+                expect_dispatch_boundary=False,
+                patch={
+                    "claimToken": claim_token,
+                    "pendingSince": pending_since,
+                    "operationId": op_id,
+                    "identity": identity,
+                    "reclaimed": True,
+                    "dispatchBoundary": False,
+                    "priorClaimToken": old_token,
+                    "state": EXEC_PENDING,
+                },
+            )
+            if not won:
+                # CAS rolled back — use only the captured UUID, never expired ORM.
+                return await _response_after_lost_claim(
+                    db,
+                    message_id=claim_row_id,
+                    conversation_id=conversation_id,
+                    binding=binding,
+                    user_mid=user_mid,
+                    asst_mid=asst_mid,
+                    op_id=op_id,
+                )
+            claim_meta = {
+                **claim_meta,
+                "claimToken": claim_token,
+                "dispatchBoundary": False,
+                "state": EXEC_PENDING,
+            }
+        elif (
+            claim_meta.get("state") == EXEC_PENDING
+            and claim_row_id is not None
+            and (
+                bool(claim_meta.get("dispatchBoundary"))
+                or _dispatch_marker_missing(claim_meta)
+            )
+        ):
+            try:
+                await _update_assistant_execution(
+                    db,
+                    message_id=claim_row_id,
+                    content="Yanıt belirsiz kaldı.",
+                    state=EXEC_UNCERTAIN,
+                    operation_id=op_id,
+                    status="provider_uncertain",
+                    payload=None,
+                    claim_token=claim_meta.get("claimToken"),
+                )
+            except PersonalContinuationError as exc:
+                if exc.code != "execution_claim_lost":
+                    raise
+                return await _response_after_lost_claim(
+                    db,
+                    message_id=claim_row_id,
+                    conversation_id=conversation_id,
+                    binding=binding,
+                    user_mid=user_mid,
+                    asst_mid=asst_mid,
+                    op_id=op_id,
+                )
+            return await _response_after_lost_claim(
+                db,
+                message_id=claim_row_id,
+                conversation_id=conversation_id,
+                binding=binding,
+                user_mid=user_mid,
+                asst_mid=asst_mid,
+                op_id=op_id,
+            )
+        else:
+            # Snapshot content before any further session work can expire the row.
+            safe_content = "Yanıt hazırlanıyor…"
+            safe_payload = claim_meta.get("payload")
+            safe_state = claim_meta.get("state") or EXEC_PENDING
+            safe_status = claim_meta.get("status") or "pending"
+            if claim_row_id is not None:
+                snap = await _load_message_execution_snapshot(db, claim_row_id)
+                if snap is not None:
+                    return _controlled_operation_response(
+                        snapshot=snap,
+                        conversation_id=conversation_id,
+                        binding=binding,
+                        user_mid=user_mid,
+                        asst_mid=asst_mid,
+                        op_id=op_id,
+                    )
+            return {
+                "idempotent": True,
+                "conversationId": str(conversation_id),
+                "binding": binding,
+                "userMessageId": user_mid,
+                "assistantMessageId": asst_mid,
+                "operationId": op_id,
+                "executionState": safe_state,
+                "answer": safe_payload if isinstance(safe_payload, dict) else {
+                    "status": safe_status,
+                    "assistantAnswer": safe_content,
+                },
+                "activation": activation_isolation_snapshot(),
+            }
 
-    claim_message_id = raw_claim.id if raw_claim is not None else None
+    claim_message_id = claim_row_id
+    # Release conversation lock before external provider work.
+    await db.commit()
 
     # Authoritative history from DB (exclude pending placeholder from provider ctx).
     raw_hist = await db.execute(
@@ -607,6 +1169,7 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status=exc.code,
             payload=None,
+            claim_token=claim_token,
         )
         _fail(exc.code, 409)
     if bound is None:
@@ -618,6 +1181,7 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status="publication_not_found",
             payload=None,
+            claim_token=claim_token,
         )
         _fail("publication_not_found", 404)
     if bound.publication_version != int(publication_version):
@@ -629,6 +1193,7 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status="publication_version_mismatch",
             payload=None,
+            claim_token=claim_token,
         )
         _fail("publication_version_mismatch", 409)
     if bound.contract_hash.lower() != str(binding["contractHash"]).lower():
@@ -640,8 +1205,36 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status="continuation_contract_hash_mismatch",
             payload=None,
+            claim_token=claim_token,
         )
         _fail("continuation_contract_hash_mismatch", 409)
+
+    # Persist dispatch authorization before external provider execution (CAS).
+    if claim_message_id is not None:
+        authorized = await _cas_claim_transition(
+            db,
+            message_id=claim_message_id,
+            expect_claim_token=claim_token,
+            expect_state=EXEC_PENDING,
+            expect_dispatch_boundary=False,
+            patch={
+                "dispatchBoundary": True,
+                "state": EXEC_PENDING,
+                "claimToken": claim_token,
+                "operationId": op_id,
+            },
+        )
+        if not authorized:
+            # Another worker owns the claim — controlled response, no provider call.
+            return await _response_after_lost_claim(
+                db,
+                message_id=claim_message_id,
+                conversation_id=conversation_id,
+                binding=binding,
+                user_mid=user_mid,
+                asst_mid=asst_mid,
+                op_id=op_id,
+            )
 
     # Provider execution — no open ORM transaction / row lock across the call.
     try:
@@ -667,6 +1260,7 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status=exc.code,
             payload=None,
+            claim_token=claim_token,
         )
         _fail(exc.code, 409)
     except Exception:
@@ -678,6 +1272,7 @@ async def answer_and_persist_continuation(
             operation_id=op_id,
             status="provider_uncertain",
             payload=None,
+            claim_token=claim_token,
         )
         _fail("provider_uncertain", 409)
 
@@ -702,15 +1297,29 @@ async def answer_and_persist_continuation(
     safe = _public_safe_answer_payload(result)
     answer_text = str(safe.get("assistantAnswer") or "").strip() or "Yanıt alınamadı."
 
-    asst_dto = await _update_assistant_execution(
-        db,
-        message_id=claim_message_id,
-        content=answer_text[:8000],
-        state=exec_state,
-        operation_id=op_id,
-        status=status,
-        payload=safe,
-    )
+    try:
+        asst_dto = await _update_assistant_execution(
+            db,
+            message_id=claim_message_id,
+            content=answer_text[:8000],
+            state=exec_state,
+            operation_id=op_id,
+            status=status,
+            payload=safe,
+            claim_token=claim_token,
+        )
+    except PersonalContinuationError as exc:
+        if exc.code != "execution_claim_lost":
+            raise
+        return await _response_after_lost_claim(
+            db,
+            message_id=claim_message_id,
+            conversation_id=conversation_id,
+            binding=binding,
+            user_mid=user_mid,
+            asst_mid=asst_mid,
+            op_id=op_id,
+        )
 
     return {
         "idempotent": False,
@@ -718,6 +1327,9 @@ async def answer_and_persist_continuation(
         "binding": binding,
         "userMessage": user_dto.model_dump(mode="json"),
         "assistantMessage": asst_dto.model_dump(mode="json"),
+        "userMessageId": user_mid,
+        "assistantMessageId": asst_mid,
+        "operationId": op_id,
         "executionState": exec_state,
         "answer": {
             "status": status,

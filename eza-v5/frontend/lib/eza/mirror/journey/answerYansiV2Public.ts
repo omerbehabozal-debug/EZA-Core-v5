@@ -25,6 +25,7 @@ export type YansiV2AnswerOk = {
   publicationVersion: number;
   assistantAnswer: string;
   sources: unknown[];
+  answerPolicyMode?: string | null;
   reason?: string | null;
   status: string;
   /** False for soft gates (quota/budget/flag_off) — do not append to live history. */
@@ -108,6 +109,10 @@ export function parseYansiV2AnswerResponse(
     publicationVersion,
     assistantAnswer,
     sources: Array.isArray(raw.sources) ? raw.sources : [],
+    answerPolicyMode:
+      typeof raw.answerPolicyMode === 'string' && raw.answerPolicyMode.trim()
+        ? raw.answerPolicyMode.trim()
+        : null,
     reason: typeof raw.reason === 'string' ? raw.reason : null,
     status,
     appendToLiveHistory,

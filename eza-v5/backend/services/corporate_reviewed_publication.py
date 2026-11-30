@@ -303,6 +303,7 @@ async def transition_corporate_draft(
             expected_revision=int(expected_revision),
             approval_note=approval_note,
             commit=False,
+            via_product_adapter="corporate_reviewed",
         )
     except drafts.ConversationDraftV2Error as exc:
         fail(exc.code, 409 if exc.code != "draft_not_found" else 404)
@@ -442,10 +443,15 @@ async def publish_corporate_reviewed_conversation(
             commit=False,
             seal_answer_policy=POLICY_STRICT if seal_v21 else None,
             allow_inactive_v21_writer=bool(seal_v21 and allow_fixture),
+            via_product_adapter="corporate_reviewed",
         )
     except ConversationPublishV2Error as exc:
         await db.rollback()
-        fail(exc.code, 409)
+        # Target / request validation must be controlled 422, not a generic 409.
+        from backend.services.yansi.http_errors import _PUBLISH_STATUS
+
+        status = _PUBLISH_STATUS.get(exc.code, 409)
+        fail(exc.code, status)
 
     confirmed_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     enriched = {

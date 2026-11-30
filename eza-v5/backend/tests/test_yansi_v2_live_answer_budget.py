@@ -78,8 +78,19 @@ async def _empty_siblings(business_id, version_ids):
 
 
 def test_official_gpt4o_mini_reserve_ceiling():
+    from backend.services.yansi.live_answer_budget import (
+        chat_stage_micro,
+        compute_reserve_micro,
+        embed_stage_micro,
+    )
+
     limits = load_limits()
-    assert limits.reserve_micro == 750
+    # Combined ceiling: embedding + grounded gen + optional general gen.
+    assert limits.reserve_micro == compute_reserve_micro()
+    assert limits.reserve_micro == embed_stage_micro() + chat_stage_micro() * 2
+    assert chat_stage_micro() == 750
+    assert embed_stage_micro() == 40
+    assert limits.reserve_micro == 1540
     assert limits.input_per_million == Decimal("0.15")
     assert limits.output_per_million == Decimal("0.60")
     assert estimate_usage_micro(prompt_tokens=1000, completion_tokens=100) == 210
@@ -315,7 +326,8 @@ async def test_business_count_limit(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_business_usd_budget(monkeypatch):
-    monkeypatch.setenv("BILIGN_LIVE_ANSWER_BUSINESS_DAILY_USD", "0.00075")
+    # One combined reserve ceiling (embed + 2 chat stages) exhausts the daily USD.
+    monkeypatch.setenv("BILIGN_LIVE_ANSWER_BUSINESS_DAILY_USD", "0.00154")
     reset_live_answer_budget_for_tests()
     res = await reserve_live_answer(business_id=BIZ, user_id="u1", ip_hash=None)
     await settle_live_answer(res, outcome="uncertain")
@@ -326,7 +338,7 @@ async def test_business_usd_budget(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_platform_usd_budget(monkeypatch):
-    monkeypatch.setenv("BILIGN_LIVE_ANSWER_PLATFORM_DAILY_USD", "0.00075")
+    monkeypatch.setenv("BILIGN_LIVE_ANSWER_PLATFORM_DAILY_USD", "0.00154")
     monkeypatch.setenv("BILIGN_LIVE_ANSWER_BUSINESS_DAILY_USD", "2")
     reset_live_answer_budget_for_tests()
     other = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
@@ -382,12 +394,12 @@ async def test_ledger_unavailable_fail_closed(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_release_refunds_usd_for_next_caller(monkeypatch):
-    monkeypatch.setenv("BILIGN_LIVE_ANSWER_BUSINESS_DAILY_USD", "0.00075")
+    monkeypatch.setenv("BILIGN_LIVE_ANSWER_BUSINESS_DAILY_USD", "0.00154")
     reset_live_answer_budget_for_tests()
     res = await reserve_live_answer(business_id=BIZ, user_id="u1", ip_hash=None)
     await settle_live_answer(res, outcome="release")
     res2 = await reserve_live_answer(business_id=BIZ, user_id="u2", ip_hash=None)
-    assert res2.reserve_micro == 750
+    assert res2.reserve_micro == load_limits().reserve_micro
 
 
 @pytest.mark.asyncio

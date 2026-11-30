@@ -15,6 +15,9 @@ export function mapStudioDraftPreviewToFrozenArtifact(input: {
   brandName?: string | null;
   /** Resolved studio cover URL (blob or fixture) — preferred over sealed contentPath. */
   sceneImageUrl?: string | null;
+  /** Parallel to turns — resolved image src (blob/fixture) for embedded media parity. */
+  turnMediaSrcs?: Array<string | null | undefined>;
+  turnMediaAssetIds?: Array<string | null | undefined>;
   slug?: string | null;
 }): PublicFrozenJourneyArtifact | null {
   const steps: PublicFrozenJourneyStep[] = input.preview.turns
@@ -43,6 +46,21 @@ export function mapStudioDraftPreviewToFrozenArtifact(input: {
       ? input.sceneImageUrl.trim()
       : null;
 
+  // Studio preview media keyed by stepIndex (MirrorFrozenReplay uses steps[stepIndex - 1]).
+  const mediaByStep = new Map<number, { type: 'image'; assetId: string; title: string; contentPath: string }[]>();
+  input.preview.turns.forEach((turn, index) => {
+    const src = (input.turnMediaSrcs?.[index] || '').trim();
+    const assetId = (input.turnMediaAssetIds?.[index] || '').trim();
+    const title = (turn.mediaTitle || '').trim() || 'Medya';
+    if (!src || !assetId) return;
+    mediaByStep.set(turn.stepIndex, [
+      { type: 'image', assetId, title, contentPath: src },
+    ]);
+  });
+  const maxStep = Math.max(0, ...steps.map((step) => step.stepIndex));
+  const mediaSteps = Array.from({ length: maxStep }, (_, i) => mediaByStep.get(i + 1) || []);
+  const hasMedia = mediaSteps.some((row) => row.length > 0);
+
   return {
     slug,
     journeyId: slug,
@@ -55,7 +73,7 @@ export function mapStudioDraftPreviewToFrozenArtifact(input: {
     steps,
     replayReady: true,
     sourceKind: 'v2_publication',
-    contentKind: 'conversation',
+    contentKind: hasMedia ? 'mixed' : 'conversation',
     // Preview must not hit public /answer or open live continuation.
     liveContinuationAvailable: false,
     businessPublisher: {
@@ -66,5 +84,13 @@ export function mapStudioDraftPreviewToFrozenArtifact(input: {
       verified: false,
       official: false,
     },
+    ...(hasMedia
+      ? {
+          businessMedia: {
+            cover: null,
+            steps: mediaSteps,
+          },
+        }
+      : {}),
   };
 }

@@ -6,6 +6,8 @@ Does not alter V1 Studio or image-only publish paths.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -98,8 +100,19 @@ async def _resolve_turn_media(
             elif media["type"] == "video":
                 if asset.asset_type != "video":
                     raise ConversationPublishV2Error("asset_type_mismatch")
+                # Beta: external HTTPS video cannot guarantee immutable/revocable delivery.
+                from backend.services.yansi.external_video_publish_policy import (
+                    EXTERNAL_HTTPS_VIDEO_PUBLISH_CODE,
+                    is_external_https_video,
+                )
+
+                if is_external_https_video(
+                    asset_type=asset.asset_type, locator_kind=asset.locator_kind
+                ):
+                    raise ConversationPublishV2Error(EXTERNAL_HTTPS_VIDEO_PUBLISH_CODE)
                 if asset.locator_kind != "https" or not asset.locator:
-                    raise ConversationPublishV2Error("video_media_https_required")
+                    # Storage/local video sealing is not offered for beta either.
+                    raise ConversationPublishV2Error(EXTERNAL_HTTPS_VIDEO_PUBLISH_CODE)
                 media_blocks.append({
                     "type": "video",
                     "assetId": str(asset.id).lower(),
@@ -214,16 +227,80 @@ def build_conversation_bundle_items(
     return items
 
 
-def _idempotency_map(node: MirrorNetworkNode) -> dict[str, int]:
+def conversation_publish_request_identity(
+    *,
+    business_id: str,
+    draft_id: str,
+    expected_draft_revision: int,
+    content_digest: str,
+    slug: str | None,
+    node_id: str | None,
+    expected_current_version: int | None,
+) -> dict[str, Any]:
+    """Canonical shared conversation publish request identity (pre-seal)."""
+    return {
+        "businessId": str(business_id).strip().lower(),
+        "draftId": str(draft_id).strip().lower(),
+        "expectedDraftRevision": int(expected_draft_revision),
+        "contentDigest": str(content_digest or ""),
+        "slug": slug,
+        "nodeId": node_id,
+        "expectedCurrentVersion": expected_current_version,
+        "publicationPath": "conversation_v2",
+    }
+
+
+def conversation_publish_request_digest(identity: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _idempotency_raw_map(node: MirrorNetworkNode) -> dict[str, Any]:
     private = node.private_payload if isinstance(node.private_payload, dict) else {}
     raw = private.get("v2Idempotency") or {}
+    return dict(raw) if isinstance(raw, dict) else {}
+
+
+def _parse_idempotency_record(raw: Any) -> dict[str, Any]:
+    """Return a validated identity-bound idempotency record or fail closed.
+
+    Legacy ``int`` publication-version-only entries lack request identity evidence
+    and must not silently replay under a changed request.
+    """
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        raise ConversationPublishV2Error("idempotency_conflict")
     if not isinstance(raw, dict):
-        return {}
-    out: dict[str, int] = {}
-    for key, version in raw.items():
-        if isinstance(key, str) and isinstance(version, int) and not isinstance(version, bool):
-            out[key] = version
-    return out
+        raise ConversationPublishV2Error("idempotency_conflict")
+    version = raw.get("publicationVersion")
+    digest = raw.get("requestDigest")
+    identity = raw.get("requestIdentity")
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or not isinstance(digest, str)
+        or not digest
+        or not isinstance(identity, dict)
+    ):
+        raise ConversationPublishV2Error("idempotency_conflict")
+    return {
+        "publicationVersion": version,
+        "requestDigest": digest,
+        "requestIdentity": identity,
+    }
+
+
+def _build_idempotency_record(
+    *,
+    publication_version: int,
+    request_digest: str,
+    request_identity: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "publicationVersion": int(publication_version),
+        "requestDigest": request_digest,
+        "requestIdentity": dict(request_identity),
+    }
 
 
 async def _find_idempotent_publication(
@@ -231,14 +308,18 @@ async def _find_idempotent_publication(
     *,
     node: MirrorNetworkNode,
     idempotency_key: str,
+    request_digest: str,
 ) -> YansiPublicationVersionV2 | None:
-    version = _idempotency_map(node).get(idempotency_key)
-    if version is None:
+    raw_map = _idempotency_raw_map(node)
+    if idempotency_key not in raw_map:
         return None
+    record = _parse_idempotency_record(raw_map.get(idempotency_key))
+    if record["requestDigest"] != request_digest:
+        raise ConversationPublishV2Error("idempotency_conflict")
     return await db.scalar(
         select(YansiPublicationVersionV2).where(
             YansiPublicationVersionV2.node_id == node.id,
-            YansiPublicationVersionV2.publication_version == version,
+            YansiPublicationVersionV2.publication_version == record["publicationVersion"],
         )
     )
 
@@ -266,7 +347,8 @@ async def _resolve_or_create_node(
             raise ConversationPublishV2Error("revision_conflict")
         return node
 
-    candidate_slug = (slug or "").strip() or generate_mirror_slug(title)
+    # ``slug`` is already canonical (None → auto-generate).
+    candidate_slug = slug or generate_mirror_slug(title)
     existing = await db.scalar(
         select(MirrorNetworkNode).where(MirrorNetworkNode.slug == candidate_slug)
     )
@@ -376,6 +458,7 @@ async def publish_approved_conversation_v2(
     commit: bool = True,
     seal_answer_policy: dict[str, Any] | None = None,
     allow_inactive_v21_writer: bool = False,
+    via_product_adapter: str | None = None,
 ) -> dict[str, Any]:
     """Atomically publish an approved frozen conversation draft.
 
@@ -387,10 +470,30 @@ async def publish_approved_conversation_v2(
     ``seal_answer_policy`` + ``allow_inactive_v21_writer`` exercise v2.1 sealing
     through authorized fixtures only (V21_WRITER_ACTIVATION_ENABLED stays False).
     """
+    from backend.services.yansi.product_publication_boundary import (
+        ProductPublicationBoundaryError,
+        assert_classified_publish_seal,
+    )
+    from backend.services.yansi.publish_target import (
+        PublishTargetValidationError,
+        normalize_shared_request_publish_target,
+    )
+
     biz = _uuid(business_id, "business_not_found")
     actor_id = _uuid(actor_user_id, "inactive_account")
     draft_uuid = _uuid(draft_id, "draft_not_found")
-    node_uuid = _uuid(node_id) if node_id else None
+    # Shared V2 request contract: max 80; blank/whitespace → omitted (auto-slug).
+    try:
+        target = normalize_shared_request_publish_target(
+            slug=slug,
+            node_id=node_id,
+            expected_current_version=expected_current_version,
+        )
+    except PublishTargetValidationError as exc:
+        raise ConversationPublishV2Error(exc.code) from exc
+    slug = target["slug"]
+    node_uuid = _uuid(target["nodeId"]) if target["nodeId"] else None
+    expected_current_version = target["expectedCurrentVersion"]
     if idempotency_key is not None:
         key = str(idempotency_key).strip()
         if not key or len(key) > 128:
@@ -406,14 +509,36 @@ async def publish_approved_conversation_v2(
         blocked = public_publish_block_reason(business)
         if blocked is not None:
             raise ConversationPublishV2Error(blocked)
+        # Product workflow + sealed policy before any publication mutation.
+        try:
+            assert_classified_publish_seal(
+                business,
+                seal_answer_policy=seal_answer_policy,
+                allow_inactive_v21_writer=allow_inactive_v21_writer,
+                via_product_adapter=via_product_adapter,
+            )
+        except ProductPublicationBoundaryError as exc:
+            raise ConversationPublishV2Error(exc.code) from exc
         draft = await drafts._load_draft_for_update(db, business_id=biz, draft_id=draft_uuid)
     except drafts.ConversationDraftV2Error as exc:
         raise _map_draft_error(exc) from exc
 
-    if int(draft.revision) != int(expected_draft_revision):
-        raise ConversationPublishV2Error("revision_conflict")
-
     # Prefer existing published node for idempotent retries (draft may already be published).
+    # Equivalent same-key replay must be resolved BEFORE the draft revision token check:
+    # a prior winner bumps draft.revision, and a serialized peer must return the sealed
+    # publication rather than revision_conflict. Replay still requires matching
+    # canonical request identity (tenant/draft/target/revision pins).
+    request_identity = conversation_publish_request_identity(
+        business_id=str(biz),
+        draft_id=str(draft.id),
+        expected_draft_revision=int(expected_draft_revision),
+        content_digest=str(draft.content_digest or ""),
+        slug=slug,
+        node_id=str(node_uuid).lower() if node_uuid else None,
+        expected_current_version=expected_current_version,
+    )
+    request_digest = conversation_publish_request_digest(request_identity)
+
     resolve_node_id = node_uuid or draft.published_node_id
     node = await _resolve_or_create_node(
         db,
@@ -427,7 +552,10 @@ async def publish_approved_conversation_v2(
 
     if idempotency_key:
         prior = await _find_idempotent_publication(
-            db, node=node, idempotency_key=idempotency_key,
+            db,
+            node=node,
+            idempotency_key=idempotency_key,
+            request_digest=request_digest,
         )
         if prior is not None:
             bundle_version = await db.get(
@@ -452,6 +580,9 @@ async def publish_approved_conversation_v2(
             )
         if node.current_v2_publication_version != expected_current_version:
             raise ConversationPublishV2Error("revision_conflict")
+
+    if int(draft.revision) != int(expected_draft_revision):
+        raise ConversationPublishV2Error("revision_conflict")
 
     try:
         drafts.assert_draft_approval_current(draft)
@@ -598,6 +729,17 @@ async def publish_approved_conversation_v2(
     publication_version = next_publication_version(node.current_v2_publication_version)
     content_kind = "mixed" if cover_block is not None else "conversation"
     manifest = build_conversation_manifest(turns=sealed_turns, cover=cover_block)
+    from backend.services.yansi.external_video_publish_policy import assert_manifest_allows_seal
+
+    try:
+        assert_manifest_allows_seal(manifest)
+    except Exception as exc:
+        # Translate HTTPException from fail() into ConversationPublishV2Error.
+        detail = getattr(exc, "detail", None)
+        code = detail.get("code") if isinstance(detail, dict) else None
+        if code:
+            raise ConversationPublishV2Error(str(code)) from exc
+        raise
     approval_metadata = {
         "approvedBy": str(draft.approved_by).lower(),
         "approvedAt": (
@@ -668,7 +810,11 @@ async def publish_approved_conversation_v2(
     private = dict(node.private_payload) if isinstance(node.private_payload, dict) else {}
     if idempotency_key:
         mapping = dict(private.get("v2Idempotency") or {})
-        mapping[idempotency_key] = publication_version
+        mapping[idempotency_key] = _build_idempotency_record(
+            publication_version=publication_version,
+            request_digest=request_digest,
+            request_identity=request_identity,
+        )
         private["v2Idempotency"] = mapping
     private["yansiV2Publish"] = "conversation_frozen"
     private["v2ConversationDraftId"] = str(draft.id).lower()
@@ -690,6 +836,7 @@ async def publish_approved_conversation_v2(
             db,
             node_id=node.id,
             idempotency_key=idempotency_key,
+            request_digest=request_digest,
             draft=draft,
             commit=commit,
         )
@@ -709,6 +856,7 @@ async def publish_approved_conversation_v2(
                 db,
                 node_id=node.id,
                 idempotency_key=idempotency_key,
+                request_digest=request_digest,
                 draft=draft,
                 commit=True,
             )
@@ -732,6 +880,7 @@ async def _recover_after_version_conflict(
     *,
     node_id: uuid.UUID,
     idempotency_key: str | None,
+    request_digest: str,
     draft: YansiV2ConversationDraft,
     commit: bool,
 ) -> dict[str, Any] | None:
@@ -744,9 +893,16 @@ async def _recover_after_version_conflict(
     node = result.scalar_one_or_none()
     if node is None:
         return None
-    prior = await _find_idempotent_publication(
-        db, node=node, idempotency_key=idempotency_key,
-    )
+    try:
+        prior = await _find_idempotent_publication(
+            db,
+            node=node,
+            idempotency_key=idempotency_key,
+            request_digest=request_digest,
+        )
+    except ConversationPublishV2Error:
+        # Changed identity or insufficient historical evidence — do not replay.
+        raise
     if prior is None:
         return None
     bundle_version = await db.get(

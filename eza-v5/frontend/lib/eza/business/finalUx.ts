@@ -49,17 +49,22 @@ export function businessFinalUxActive(allowFixture = false): boolean {
 }
 
 /**
- * Resolve final UX from product flag + optional local query fixture.
+ * Resolve final UX from backend readiness + authoritative tenant eligibility.
+ *
+ * ``NEXT_PUBLIC_BILIGN_BUSINESS_FINAL_UX_ENABLED`` alone must not open the UI —
+ * the server-owned `businessFinalUxEligible` / tenant allowlist is required.
  * Production builds ignore `?finalUx=1` unless the public local-fixture env is set.
- * When ``backendReady`` is false, the product flag alone does not open final UX.
  */
 export function resolveBusinessFinalUx(
   searchFinalUx: string | null | undefined,
-  backendReady = true
+  backendReady = true,
+  tenantEligible = false
 ): boolean {
-  if (BILIGN_BUSINESS_FINAL_UX_ENABLED) {
-    return backendReady !== false;
-  }
+  if (backendReady === false) return false;
+  // Server enrollment is authoritative for both controlled and public-flag paths.
+  if (tenantEligible) return true;
+  // Global public env flag alone must not grant access without tenant eligibility.
+  void BILIGN_BUSINESS_FINAL_UX_ENABLED;
   if (searchFinalUx === '1' && localFinalUxQueryAllowed()) return true;
   return false;
 }
@@ -70,12 +75,31 @@ export function resolveBusinessFinalTab(
   allowFixture = false
 ): string {
   if (!businessFinalUxActive(allowFixture)) return requested;
-  if (requested === 'Genel Bakış' || requested === 'Yansılarım') return 'Yansılarım';
-  if (requested === 'Bilgi Havuzu' || requested === 'İçerik Kütüphanesi') {
-    // Knowledge/media remain optional from create — not primary nav.
-    return 'Yansı Oluştur';
+  return coerceBusinessNavTab(requested, true);
+}
+
+const LEGACY_BUSINESS_NAV = [
+  'Genel Bakış',
+  'Bilgi Havuzu',
+  'İçerik Kütüphanesi',
+  'Yansı Oluştur',
+  'Yansılarım',
+  'Ayarlar',
+] as const;
+
+/**
+ * Keep the selected workspace tab valid when final UX / eligibility flips asynchronously.
+ * Reuses the same nav sets as SainaBusinessManager — does not invent new destinations.
+ */
+export function coerceBusinessNavTab(requested: string, finalUxActive: boolean): string {
+  if (finalUxActive) {
+    if ((BUSINESS_FINAL_NAV as readonly string[]).includes(requested)) return requested;
+    if (requested === 'Genel Bakış' || requested === 'Yansılarım') return 'Yansılarım';
+    if (requested === 'Bilgi Havuzu' || requested === 'İçerik Kütüphanesi') return 'Yansı Oluştur';
+    if (requested === 'Ayarlar' || requested === 'Marka Profilim') return requested === 'Marka Profilim' ? 'Marka Profilim' : 'Ayarlar';
+    return 'Yansılarım';
   }
-  if (requested === 'Marka Profilim' || requested === 'Ayarlar') return requested;
-  if ((BUSINESS_FINAL_NAV as readonly string[]).includes(requested)) return requested;
-  return 'Yansılarım';
+  if ((LEGACY_BUSINESS_NAV as readonly string[]).includes(requested)) return requested;
+  if (requested === 'Marka Profilim') return 'Ayarlar';
+  return 'Genel Bakış';
 }

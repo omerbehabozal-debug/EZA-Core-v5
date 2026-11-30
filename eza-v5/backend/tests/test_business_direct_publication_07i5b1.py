@@ -171,6 +171,8 @@ async def _seed_verified_business(db) -> SimpleNamespace:
         db, business.id, verified=True, official=False, status="active"
     )
     await db.refresh(business)
+    # 08A.8A — write paths require server-owned rollout enrollment.
+    os.environ["BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS"] = str(business.id)
     return SimpleNamespace(owner=owner, business=business, claims={"user_id": str(owner.id)})
 
 
@@ -260,38 +262,46 @@ async def test_prepare_auto_pdf_and_private_source_permissions():
 async def test_creator_confirmation_semantics_not_corporate():
     async with _pg_session() as Session:
         async with Session() as db:
-            seeded = await _seed_verified_business(db)
-            draft = await simple.create_simple_conversation_draft(
-                db,
-                seeded.claims,
-                business_id=seeded.business.id,
-                title="Confirm",
-                turns=_turns(1),
-                allow_fixture=True,
-            )
-            out = await direct.publish_business_direct_conversation(
-                db,
-                seeded.claims,
-                business_id=seeded.business.id,
-                draft_id=draft["id"],
-                slug=f"c-{uuid.uuid4().hex[:8]}",
-                idempotency_key=f"conf-{uuid.uuid4().hex[:10]}",
-                allow_fixture=True,
-            )
-            assert out["confirmationKind"] == direct.CREATOR_DIRECT_CONFIRMATION
-            assert out["corporateEditorialApproval"] is False
-            assert out["confirmationSemantics"]["satisfiesCorporateEditorialApproval"] is False
-            # Sealed ApprovalMetadata stays Strict/legacy; structural kind is on draft snapshot.
-            assert "confirmationKind" not in (
-                out["public"]["contract"].get("approvalMetadata") or {}
-            )
-            row = await db.get(YansiV2ConversationDraft, uuid.UUID(draft["id"]))
-            sem = direct.confirmation_semantics(row)
-            assert sem["isCreatorDirectConfirmation"] is True
-            assert sem["satisfiesCorporateEditorialApproval"] is False
-            assert row.effective_policy_snapshot["confirmationKind"] == (
-                direct.CREATOR_DIRECT_CONFIRMATION
-            )
+            os.environ["V21_WRITER_ACTIVATION_ENABLED"] = "true"
+            try:
+                seeded = await _seed_verified_business(db)
+                draft = await simple.create_simple_conversation_draft(
+                    db,
+                    seeded.claims,
+                    business_id=seeded.business.id,
+                    title="Confirm",
+                    turns=_turns(1),
+                    allow_fixture=True,
+                )
+                out = await direct.publish_business_direct_conversation(
+                    db,
+                    seeded.claims,
+                    business_id=seeded.business.id,
+                    draft_id=draft["id"],
+                    expected_draft_revision=int(draft["revision"]),
+                    slug=f"c-{uuid.uuid4().hex[:8]}",
+                    idempotency_key=f"conf-{uuid.uuid4().hex[:10]}",
+                    allow_fixture=True,
+                )
+                assert out["confirmationKind"] == direct.CREATOR_DIRECT_CONFIRMATION
+                assert out["corporateEditorialApproval"] is False
+                assert out["confirmationSemantics"]["satisfiesCorporateEditorialApproval"] is False
+                assert out["answerPolicyMode"] == "flexible_grounded"
+                assert out["public"]["contract"]["contractVersion"] == "yansi-publication-v2.1"
+                assert out["public"]["contract"]["answerPolicy"]["mode"] == "flexible_grounded"
+                # Sealed ApprovalMetadata stays Strict/legacy; structural kind is on draft snapshot.
+                assert "confirmationKind" not in (
+                    out["public"]["contract"].get("approvalMetadata") or {}
+                )
+                row = await db.get(YansiV2ConversationDraft, uuid.UUID(draft["id"]))
+                sem = direct.confirmation_semantics(row)
+                assert sem["isCreatorDirectConfirmation"] is True
+                assert sem["satisfiesCorporateEditorialApproval"] is False
+                assert row.effective_policy_snapshot["confirmationKind"] == (
+                    direct.CREATOR_DIRECT_CONFIRMATION
+                )
+            finally:
+                os.environ.pop("V21_WRITER_ACTIVATION_ENABLED", None)
 
 
 @pytest.mark.asyncio
@@ -371,6 +381,7 @@ async def test_conflicting_idempotency_payload():
                 seeded.claims,
                 business_id=seeded.business.id,
                 draft_id=d1["id"],
+                expected_draft_revision=int(d1["revision"]),
                 slug=f"one-{uuid.uuid4().hex[:6]}",
                 idempotency_key=key,
                 allow_fixture=True,
@@ -391,6 +402,7 @@ async def test_conflicting_idempotency_payload():
                     seeded.claims,
                     business_id=seeded.business.id,
                     draft_id=d2["id"],
+                    expected_draft_revision=int(d2["revision"]),
                     slug=f"two-{uuid.uuid4().hex[:6]}",
                     idempotency_key=key,
                     allow_fixture=True,
@@ -418,6 +430,7 @@ async def test_verification_revocation_and_corporate_denied_and_rollback():
                 seeded.claims,
                 business_id=seeded.business.id,
                 draft_id=draft["id"],
+                expected_draft_revision=int(draft["revision"]),
                 slug=f"seal-{uuid.uuid4().hex[:6]}",
                 idempotency_key=f"seal-{uuid.uuid4().hex[:10]}",
                 allow_fixture=True,
@@ -441,6 +454,7 @@ async def test_verification_revocation_and_corporate_denied_and_rollback():
                     seeded.claims,
                     business_id=seeded.business.id,
                     draft_id=other["id"],
+                    expected_draft_revision=int(other["revision"]),
                     idempotency_key=f"blk-{uuid.uuid4().hex[:10]}",
                     allow_fixture=True,
                 )

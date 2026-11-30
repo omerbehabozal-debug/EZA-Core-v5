@@ -158,6 +158,7 @@ async def _seed_verified_business(db) -> SimpleNamespace:
         db, business.id, verified=True, official=False, status="active"
     )
     await db.refresh(business)
+    os.environ["BUSINESS_FINAL_UX_ROLLOUT_BUSINESS_IDS"] = str(business.id)
     return SimpleNamespace(owner=owner, business=business, claims={"user_id": str(owner.id)})
 
 
@@ -249,13 +250,14 @@ async def test_direct_publish_creator_confirmation_idempotent_and_unverified_blo
             assert draft["creationPath"] == "business_simple"
 
             key = f"pub-{uuid.uuid4().hex[:12]}"
+            slug = f"y-{uuid.uuid4().hex[:8]}"
             first = await direct.publish_business_direct_conversation(
                 db,
                 claims,
                 business_id=biz_id,
                 draft_id=draft["id"],
                 expected_draft_revision=draft["revision"],
-                slug=f"y-{uuid.uuid4().hex[:8]}",
+                slug=slug,
                 idempotency_key=key,
                 allow_fixture=True,
             )
@@ -265,17 +267,32 @@ async def test_direct_publish_creator_confirmation_idempotent_and_unverified_blo
             assert first["idempotent"] is False
             assert first["publicationVersion"] == 1
 
+            # Equivalent replay must bind the same publish target (slug/node/version).
+            # Omitting slug under the same key is a controlled conflict, not a replay.
             second = await direct.publish_business_direct_conversation(
                 db,
                 claims,
                 business_id=biz_id,
                 draft_id=draft["id"],
+                slug=slug,
                 idempotency_key=key,
                 allow_fixture=True,
             )
             assert second["idempotent"] is True
             assert second["publicationVersion"] == first["publicationVersion"]
             assert second["contractHash"] == first["contractHash"]
+
+            with pytest.raises(HTTPException) as mismatched:
+                await direct.publish_business_direct_conversation(
+                    db,
+                    claims,
+                    business_id=biz_id,
+                    draft_id=draft["id"],
+                    slug=f"other-{uuid.uuid4().hex[:8]}",
+                    idempotency_key=key,
+                    allow_fixture=True,
+                )
+            assert mismatched.value.detail == {"code": "direct_publish_idempotency_conflict"}
 
             # Verification lifecycle: revoke blocks NEW publishes only
             await update_brand_verification(
@@ -404,15 +421,12 @@ async def test_corporate_direct_publish_denied_reviewed_untouched():
 
 @pytest.mark.asyncio
 async def test_concurrent_direct_publish_same_idempotency_key():
-    """Publish-stage idempotency race (draft pre-approved).
+    """Concurrent equivalent direct publish: one seals, peer replays via receipt.
 
-    Creator-confirmation concurrent revision_conflict is a separate stage issue:
-    two sessions advancing the same draft revision collide before the shared
-    v2Idempotency map is consulted. Reported separately — not fixed here.
+    Classified Business drafts must not use shared approve transitions
+    (business_requires_direct_adapter). Creator confirmation stays inside the
+    direct publication adapter under the draft lock.
     """
-    from backend.models.mirror_network import MirrorNetworkNode
-    from backend.services.yansi import conversation_draft_v2 as drafts
-
     async with _pg_session() as Session:
         async with Session() as db:
             seeded = await _seed_verified_business(db)
@@ -424,56 +438,22 @@ async def test_concurrent_direct_publish_same_idempotency_key():
                 turns=_turns(1),
                 allow_fixture=True,
             )
-            reviewed = await drafts.transition_conversation_draft_v2(
-                db,
-                business_id=str(seeded.business.id),
-                actor_user_id=str(seeded.owner.id),
-                draft_id=created["id"],
-                target="review",
-                expected_revision=created["revision"],
-            )
-            approved = await drafts.transition_conversation_draft_v2(
-                db,
-                business_id=str(seeded.business.id),
-                actor_user_id=str(seeded.owner.id),
-                draft_id=reviewed["id"],
-                target="approved",
-                expected_revision=reviewed["revision"],
-                approval_note=direct.CREATOR_DIRECT_CONFIRMATION,
-            )
-            node = MirrorNetworkNode(
-                id=uuid.uuid4(),
-                slug=f"race-{uuid.uuid4().hex[:8]}",
-                user_id=seeded.owner.id,
-                visibility="private",
-                safety_status="open",
-                card_title="Race",
-                card_date="2026-11-29",
-                public_payload={"yansiV2": True},
-                private_payload={},
-                artifact_kind="legacy_landing",
-                journey_version=1,
-                freeze_status="non_frozen",
-                current_v2_publication_version=None,
-            )
-            db.add(node)
-            await db.commit()
             biz_id = seeded.business.id
-            owner_id = seeded.owner.id
-            draft_id = approved["id"]
-            rev = approved["revision"]
-            node_id = str(node.id)
+            claims = seeded.claims
+            draft_id = created["id"]
+            rev = created["revision"]
+            slug = f"race-{uuid.uuid4().hex[:8]}"
             key = "concurrent-direct-key"
 
         async def worker():
             async with Session() as wdb:
                 return await direct.publish_business_direct_conversation(
                     wdb,
-                    {"user_id": str(owner_id)},
+                    claims,
                     business_id=biz_id,
                     draft_id=draft_id,
                     expected_draft_revision=rev,
-                    node_id=node_id,
+                    slug=slug,
                     expected_current_version=None,
                     idempotency_key=key,
                     allow_fixture=True,

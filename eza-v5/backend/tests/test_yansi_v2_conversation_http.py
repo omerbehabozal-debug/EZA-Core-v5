@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from fastapi import FastAPI
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -24,7 +24,10 @@ from backend.models.production import Organization, User
 from backend.models.yansi_knowledge_bundle import YansiKnowledgeBundle, YansiKnowledgeBundleVersion
 from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
 from backend.routers import yansi_v2 as routes
-from backend.services.yansi.publish_conversation_v2 import publish_approved_conversation_v2
+from backend.services.yansi.publish_conversation_v2 import (
+    ConversationPublishV2Error,
+    publish_approved_conversation_v2,
+)
 from backend.tests.test_business_yansi import sample  # noqa: F401
 from backend.tests.test_yansi_v2_publish_image import _image_asset
 
@@ -421,6 +424,14 @@ async def _pg_conversation_sessions():
             await setup.flush()
             setup.add(member)
             await setup.commit()
+            from backend.services.business_yansi.video_authority import (
+                update_brand_verification,
+            )
+
+            await update_brand_verification(
+                setup, biz.id, verified=True, official=False, status="active"
+            )
+            await setup.refresh(biz)
 
             created = await drafts.create_conversation_draft_v2(
                 setup,
@@ -498,7 +509,166 @@ async def test_postgres_concurrent_conversation_same_idempotency_key():
         assert len(oks) == 2, f"expected both to resolve, got oks={oks} errs={errs}"
         assert {r["publicationVersion"] for r in oks} == {1}
         assert oks[0]["contractHash"] == oks[1]["contractHash"]
-        assert sum(1 for r in oks if r["idempotent"]) >= 1
+        assert sum(1 for r in oks if r["idempotent"]) == 1
+        assert sum(1 for r in oks if not r["idempotent"]) == 1
+        async with ctx.Session() as db:
+            n = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(YansiPublicationVersionV2)
+                    .where(YansiPublicationVersionV2.node_id == uuid.UUID(ctx.node_id))
+                )
+            ).scalar()
+            assert n == 1
+
+
+@pytest.mark.asyncio
+async def test_postgres_conversation_idempotency_changed_identity_conflicts():
+    """Same key with changed request identity must not replay the sealed publication."""
+    async with _pg_conversation_sessions() as ctx:
+        async with ctx.Session() as db:
+            first = await publish_approved_conversation_v2(
+                db,
+                business_id=str(ctx.business.id),
+                actor_user_id=str(ctx.owner.id),
+                draft_id=ctx.draft["id"],
+                expected_draft_revision=ctx.draft["revision"],
+                node_id=ctx.node_id,
+                expected_current_version=None,
+                idempotency_key="conv-id-key",
+            )
+            assert first["idempotent"] is False
+            assert first["publicationVersion"] == 1
+
+        async with ctx.Session() as db:
+            with pytest.raises(ConversationPublishV2Error) as slug_conflict:
+                await publish_approved_conversation_v2(
+                    db,
+                    business_id=str(ctx.business.id),
+                    actor_user_id=str(ctx.owner.id),
+                    draft_id=ctx.draft["id"],
+                    expected_draft_revision=ctx.draft["revision"],
+                    node_id=ctx.node_id,
+                    slug=f"other-{uuid.uuid4().hex[:8]}",
+                    expected_current_version=None,
+                    idempotency_key="conv-id-key",
+                )
+            assert slug_conflict.value.code == "idempotency_conflict"
+
+        async with ctx.Session() as db:
+            with pytest.raises(ConversationPublishV2Error) as rev_conflict:
+                await publish_approved_conversation_v2(
+                    db,
+                    business_id=str(ctx.business.id),
+                    actor_user_id=str(ctx.owner.id),
+                    draft_id=ctx.draft["id"],
+                    expected_draft_revision=int(ctx.draft["revision"]) + 1,
+                    node_id=ctx.node_id,
+                    expected_current_version=None,
+                    idempotency_key="conv-id-key",
+                )
+            assert rev_conflict.value.code == "idempotency_conflict"
+
+        async with ctx.Session() as db:
+            with pytest.raises(ConversationPublishV2Error) as ver_conflict:
+                await publish_approved_conversation_v2(
+                    db,
+                    business_id=str(ctx.business.id),
+                    actor_user_id=str(ctx.owner.id),
+                    draft_id=ctx.draft["id"],
+                    expected_draft_revision=ctx.draft["revision"],
+                    node_id=ctx.node_id,
+                    expected_current_version=0,
+                    idempotency_key="conv-id-key",
+                )
+            assert ver_conflict.value.code == "idempotency_conflict"
+
+        async with ctx.Session() as db:
+            n = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(YansiPublicationVersionV2)
+                    .where(YansiPublicationVersionV2.node_id == uuid.UUID(ctx.node_id))
+                )
+            ).scalar()
+            assert n == 1
+
+
+@pytest.mark.asyncio
+async def test_postgres_conversation_idempotency_foreign_draft_and_legacy_fail_closed():
+    async with _pg_conversation_sessions() as ctx:
+        from backend.services.yansi import conversation_draft_v2 as drafts
+
+        async with ctx.Session() as db:
+            await publish_approved_conversation_v2(
+                db,
+                business_id=str(ctx.business.id),
+                actor_user_id=str(ctx.owner.id),
+                draft_id=ctx.draft["id"],
+                expected_draft_revision=ctx.draft["revision"],
+                node_id=ctx.node_id,
+                expected_current_version=None,
+                idempotency_key="conv-foreign-key",
+            )
+
+        async with ctx.Session() as db:
+            other = await drafts.create_conversation_draft_v2(
+                db,
+                business_id=str(ctx.business.id),
+                actor_user_id=str(ctx.owner.id),
+                title="Other",
+                turns=[{"stepIndex": 1, "question": "Q?", "answer": "A."}],
+            )
+            reviewed = await drafts.transition_conversation_draft_v2(
+                db,
+                business_id=str(ctx.business.id),
+                actor_user_id=str(ctx.owner.id),
+                draft_id=other["id"],
+                target="review",
+                expected_revision=other["revision"],
+            )
+            approved = await drafts.transition_conversation_draft_v2(
+                db,
+                business_id=str(ctx.business.id),
+                actor_user_id=str(ctx.owner.id),
+                draft_id=reviewed["id"],
+                target="approved",
+                expected_revision=reviewed["revision"],
+            )
+            with pytest.raises(ConversationPublishV2Error) as foreign:
+                await publish_approved_conversation_v2(
+                    db,
+                    business_id=str(ctx.business.id),
+                    actor_user_id=str(ctx.owner.id),
+                    draft_id=approved["id"],
+                    expected_draft_revision=approved["revision"],
+                    node_id=ctx.node_id,
+                    expected_current_version=None,
+                    idempotency_key="conv-foreign-key",
+                )
+            assert foreign.value.code == "idempotency_conflict"
+
+        # Legacy int-only idempotency evidence must fail closed (no silent replay).
+        async with ctx.Session() as db:
+            node = await db.get(MirrorNetworkNode, uuid.UUID(ctx.node_id))
+            private = dict(node.private_payload or {})
+            private["v2Idempotency"] = {"legacy-int-key": 1}
+            node.private_payload = private
+            await db.commit()
+
+        async with ctx.Session() as db:
+            with pytest.raises(ConversationPublishV2Error) as legacy:
+                await publish_approved_conversation_v2(
+                    db,
+                    business_id=str(ctx.business.id),
+                    actor_user_id=str(ctx.owner.id),
+                    draft_id=ctx.draft["id"],
+                    expected_draft_revision=ctx.draft["revision"],
+                    node_id=ctx.node_id,
+                    expected_current_version=None,
+                    idempotency_key="legacy-int-key",
+                )
+            assert legacy.value.code == "idempotency_conflict"
 
 
 @pytest.mark.asyncio

@@ -10,6 +10,11 @@ export type SainaComposerProps = {
   onSend: (message: string) => void;
   isLoading: boolean;
   disabled?: boolean;
+  /**
+   * Blocks send / Enter without disabling the text field — used while
+   * authenticated conversation identity is still resolving.
+   */
+  lockSubmit?: boolean;
   /** A route handoff keeps the draft until the current surface unmounts. */
   preserveDraftOnSend?: boolean;
   placeholderText?: string;
@@ -24,6 +29,7 @@ export default function SainaComposer({
   onSend,
   isLoading,
   disabled = false,
+  lockSubmit = false,
   preserveDraftOnSend = false,
   placeholderText,
   onOpenAyna: _onOpenAyna,
@@ -44,7 +50,7 @@ export default function SainaComposer({
 
   const submit = (text: string) => {
     const trimmed = text.trim();
-    if (!trimmed || isLoading || disabled) return;
+    if (!trimmed || isLoading || disabled || lockSubmit) return;
     onSend(trimmed);
     if (!preserveDraftOnSend) setMessage('');
   };
@@ -88,7 +94,7 @@ export default function SainaComposer({
           className="saina-send-btn"
           aria-label="Gönder"
           data-testid="saina-send-btn"
-          disabled={!message.trim() || isLoading || disabled}
+          disabled={!message.trim() || isLoading || disabled || lockSubmit}
           onClick={() => submit(message)}
         >
           <ArrowUp size={18} />

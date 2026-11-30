@@ -24,6 +24,10 @@ from backend.services.business_yansi import platform_admin as padmin
 from backend.services.business_yansi.publication import enabled, publisher, export_editorial_conversation, publish_draft
 from backend.services.business_yansi import brand_asset_library as assets
 from backend.services.business_yansi.brand_asset_library import MAX_BRAND_LIBRARY_IMAGE_BYTES
+from backend.services.business_activation import (
+    ActivationConfigurationError,
+    business_final_ux_rollout_eligible,
+)
 from backend.security.rate_limit import rate_limit_business_application
 
 async def available():
@@ -143,10 +147,21 @@ def record(row):
     # Management DTO only: these models contain no customer conversation text.
     result={column.name:getattr(row,column.name) for column in row.__table__.columns}
     return {key:str(v) if isinstance(v,(uuid.UUID,datetime)) else v for key,v in result.items()}
+
+
+def business_record(row):
+    result = record(row)
+    try:
+        result["businessFinalUxEligible"] = business_final_ux_rollout_eligible(row)
+    except ActivationConfigurationError:
+        result["businessFinalUxEligible"] = False
+    return result
+
+
 async def recorded(db,row):
     # AsyncSession expire_on_commit requires an explicit refresh before sync attribute reads.
     await db.refresh(row)
-    return record(row)
+    return business_record(row) if isinstance(row, BusinessProfile) else record(row)
 async def manager(db,claims,business_id,role='viewer'):
     user=await svc.actor(db,claims);return user,await svc.access(db,business_id,user.id,role)
 
@@ -154,7 +169,7 @@ async def manager(db,claims,business_id,role='viewer'):
 async def mine(db=Depends(get_db),claims=Depends(get_current_user)):
     user=await svc.actor(db,claims)
     rows=await db.scalars(select(BusinessProfile).join(BusinessMember,BusinessMember.business_id==BusinessProfile.id).where(BusinessMember.user_id==user.id))
-    return {'items':[record(row) for row in rows],'canProvision':await svc.can_provision(db,user)}
+    return {'items':[business_record(row) for row in rows],'canProvision':await svc.can_provision(db,user)}
 @router.post('')
 async def provision(body:Create,db=Depends(get_db),claims=Depends(get_current_user)):
     admin=await svc.platform_admin(db,claims);return await recorded(db,await svc.create_business(db,admin,body.model_dump(mode='json')))
@@ -334,7 +349,7 @@ async def overview(business_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_c
         )
     )
     return {
-        'business':record(business),
+        'business':business_record(business),
         'role':(await db.get(BusinessMember,(business_id,user.id))).role,
         'publications':publications,
         'stats':{

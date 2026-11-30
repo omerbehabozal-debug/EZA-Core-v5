@@ -8,12 +8,11 @@ bypass activation by sending allowFixture alone.
 """
 from __future__ import annotations
 
-import os
 import uuid
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, UploadFile
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictInt
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from backend.auth.deps import get_current_user
@@ -23,12 +22,15 @@ from backend.services import business_direct_publication as direct
 from backend.services import business_onboarding as onboarding
 from backend.services import business_pdf_text as pdf_text
 from backend.services import business_simple_creation as simple
+from backend.services.business_yansi import service as byansi_svc
 from backend.services.business_yansi.service import fail
 from backend.services.business_activation import (
     ActivationConfigurationError,
     business_final_ux_backend_ready,
     business_public_onboarding_enabled,
     flexible_live_answers_enabled,
+    local_fixture_override_authorized,
+    resolve_allow_fixture,
     v21_writer_activation_enabled,
 )
 
@@ -36,22 +38,6 @@ router = APIRouter(
     prefix="/api/business-direct",
     tags=["Business Direct Publication"],
 )
-
-
-def local_fixture_override_authorized() -> bool:
-    """Server-side local QA gate — never true from URL params alone."""
-    return os.getenv("BILIGN_LOCAL_FIXTURE_OVERRIDE", "").strip().lower() in {
-        "1",
-        "true",
-        "yes",
-    }
-
-
-def resolve_allow_fixture(requested: bool) -> bool:
-    """Client may request allowFixture; server only grants it under local override env."""
-    if not requested:
-        return False
-    return local_fixture_override_authorized()
 
 
 class PrepareSourcesBody(BaseModel):
@@ -82,24 +68,24 @@ class ApplyProposalBody(BaseModel):
 
 
 class DirectPublishBody(BaseModel):
-    expectedDraftRevision: Optional[int] = Field(default=None, ge=1)
+    expectedDraftRevision: StrictInt = Field(ge=1)
     slug: Optional[str] = Field(default=None, min_length=2, max_length=64)
     nodeId: Optional[uuid.UUID] = None
-    expectedCurrentVersion: Optional[int] = Field(default=None, ge=0)
+    expectedCurrentVersion: Optional[StrictInt] = Field(default=None, ge=0)
     idempotencyKey: Optional[str] = Field(default=None, min_length=8, max_length=128)
     allowFixture: bool = False
 
 
 class DirectImagePublishBody(BaseModel):
     assetId: uuid.UUID
-    expectedAssetRevision: int = Field(ge=0)
+    expectedAssetRevision: StrictInt = Field(ge=0)
     title: str = Field(min_length=1, max_length=200)
     description: Optional[str] = Field(default=None, max_length=2000)
     knowledgeNotes: Optional[list[str]] = None
     knowledgeSources: Optional[list[dict[str, Any]]] = None
     slug: Optional[str] = Field(default=None, min_length=2, max_length=64)
     nodeId: Optional[uuid.UUID] = None
-    expectedCurrentVersion: Optional[int] = Field(default=None, ge=0)
+    expectedCurrentVersion: Optional[StrictInt] = Field(default=None, ge=0)
     idempotencyKey: Optional[str] = Field(default=None, min_length=8, max_length=128)
     allowFixture: bool = False
 
@@ -169,9 +155,30 @@ async def prepare_sources_upload(
     creatorText: Optional[str] = Form(default=None),
     title: Optional[str] = Form(default=None),
     allowFixture: Optional[str] = Form(default=None),
+    idempotencyKey: Optional[str] = Form(default=None),
+    operationId: Optional[str] = Form(default=None),
     pdf: UploadFile | None = File(default=None),
 ) -> dict[str, Any]:
-    """Multipart PDF upload — server extracts text-layer automatically (no OCR)."""
+    """Multipart PDF upload — server extracts text-layer automatically (no OCR).
+
+    Principal, realm, product, tenant, capability, and final-UX rollout checks all
+    run before any application-level PDF byte read or extraction. Application-level
+    bounded read does not claim to prevent upstream multipart buffering.
+
+    Optional ``idempotencyKey`` (preferred) or ``operationId`` (alias) binds the
+    logical prepare operation via ProvisioningReceipt — same convention as direct
+    publish. Callers omitting both remain compatible (no content-equal merge).
+    """
+    from backend.services.business_activation import assert_business_final_ux_rollout_for_write
+
+    requested = str(allowFixture or "").strip().lower() in {"1", "true", "yes"}
+    allow_fixture = resolve_allow_fixture(requested)
+    # Fail closed on activation / principal / tenant / rollout before touching PDF bytes.
+    simple.assert_simple_creation_enabled(allow_fixture=allow_fixture)
+    user = await byansi_svc.actor(db, claims)
+    brand = await simple._assert_business_prepare_context(db, business_id, user.id)
+    assert_business_final_ux_rollout_for_write(brand)
+
     pdf_bytes: bytes | None = None
     if pdf is not None:
         filename = (pdf.filename or "").lower()
@@ -181,8 +188,11 @@ async def prepare_sources_upload(
             or content_type in {"application/pdf", "application/x-pdf"}
         ):
             fail("unsupported_document_type", 422)
-        pdf_bytes = await pdf.read()
-    requested = str(allowFixture or "").strip().lower() in {"1", "true", "yes"}
+        # Magic-byte check after bounded read (misleading content-type rejected).
+        pdf_bytes = await pdf_text.read_pdf_upload_bounded(pdf)
+        if pdf_bytes and not pdf_bytes.startswith(b"%PDF"):
+            fail("unsupported_document_type", 422)
+    operation_id = (idempotencyKey or operationId or "").strip() or None
     return await simple.prepare_business_sources(
         db,
         claims,
@@ -190,7 +200,8 @@ async def prepare_sources_upload(
         creator_text=creatorText,
         pdf_bytes=pdf_bytes,
         title=title,
-        allow_fixture=resolve_allow_fixture(requested),
+        allow_fixture=allow_fixture,
+        operation_id=operation_id,
     )
 
 

@@ -122,7 +122,9 @@ export default function BusinessYansiStudio({
     const sourceIds = new Set(steps.flatMap((step) => step.sources));
     return assets.filter(
       (asset) =>
-        (asset.asset_type === 'image' || asset.asset_type === 'video') &&
+        // Beta: external HTTPS video covers cannot seal (immutable/revocable delivery unavailable).
+        (asset.asset_type === 'image' ||
+          (asset.asset_type === 'video' && asset.locator_kind === 'storage')) &&
         asset.public_allowed &&
         asset.status !== 'archived' &&
         asset.links.some((link) => link.status === 'active' && sourceIds.has(link.confirmed_version_id))

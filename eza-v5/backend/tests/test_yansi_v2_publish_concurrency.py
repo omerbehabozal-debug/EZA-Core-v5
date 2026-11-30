@@ -223,6 +223,8 @@ async def _pg_sessions():
             biz = BusinessProfile(
                 id=org.id, slug=f"r-{uuid.uuid4().hex[:6]}", name="Race",
                 owner_id=owner.id, status="active",
+                verified=True, official=False,
+                product_kind="business", product_revision=1,
             )
             member = BusinessMember(business_id=org.id, user_id=owner.id, role="owner")
             asset = BusinessBrandAsset(
