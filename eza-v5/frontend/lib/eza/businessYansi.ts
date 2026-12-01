@@ -601,6 +601,44 @@ export function yansiV2CoverImageSuggestionPreviewUrl(
   );
 }
 
+export type BrandMediaObservationDto = {
+  assetId: string;
+  assetType?: string | null;
+  status: string;
+  observationsEnabled?: boolean;
+  analyzerReady?: boolean;
+  summary?: string | null;
+  tags?: string[];
+  visibleText?: string | null;
+  frameCount?: number | null;
+  fullVideoUnderstood?: boolean;
+  errorCode?: string | null;
+  reason?: string | null;
+  observationId?: string | null;
+  analyzerProfile?: string | null;
+  aiObservationsAreVerifiedFacts?: boolean;
+};
+
+/** GET /api/business-yansi/{id}/assets/{assetId}/observation — read-only status. */
+export async function fetchBrandMediaObservation(
+  businessId: string,
+  assetId: string,
+): Promise<BrandMediaObservationDto> {
+  return businessRequest(`/${businessId}/assets/${assetId}/observation`);
+}
+
+/** POST /api/business-yansi/{id}/assets/{assetId}/links */
+export async function setBrandAssetLinks(
+  businessId: string,
+  assetId: string,
+  input: { knowledgeVersionIds: string[]; revision: number },
+): Promise<BrandAsset> {
+  return businessRequest(`/${businessId}/assets/${assetId}/links`, 'POST', {
+    knowledgeVersionIds: input.knowledgeVersionIds || [],
+    revision: input.revision,
+  });
+}
+
 export function uploadBrandVideo(
   businessId: string,
   file: File,

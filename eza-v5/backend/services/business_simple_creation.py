@@ -16,7 +16,7 @@ import re
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,7 +53,9 @@ MAX_SOURCE_CHARS = 50_000
 MIN_PASSAGE_CHARS = 8
 MAX_PASSAGE_CHARS = 4000
 CREATOR_SOURCE_CATEGORY = "business_simple_source"
+OBSERVATION_SOURCE_CATEGORY = "business_media_observation"
 NS_BUSINESS_DIRECT_PREPARE = "business.direct.prepare_sources"
+NS_BUSINESS_DIRECT_BIND_OBS = "business.direct.bind_observations"
 
 
 def __getattr__(name: str):
@@ -535,6 +537,373 @@ async def apply_ai_proposal_to_simple_draft(
         "published": False,
         "paidAiChargedHere": False,
     }
+
+
+def _observation_knowledge_body(
+    *,
+    asset: BusinessBrandAsset,
+    summary: str | None,
+    tags: tuple[str, ...] | list[str] | None,
+    visible_text: str | None,
+    frame_count: int,
+    asset_type: str,
+) -> str:
+    """Labeled machine observation text — never presented as verified brand facts."""
+    tag_line = ", ".join(str(t) for t in (tags or []) if str(t).strip()) or "—"
+    lines = [
+        "MAKİNE GÖZLEMİ — DOĞRULANMIŞ MARKA BİLGİSİ DEĞİLDİR.",
+        f"Kaynak varlık: {(asset.title or '').strip() or 'adsız'} ({str(asset.id).lower()})",
+        f"Varlık türü: {asset_type}",
+        f"Özet: {(summary or '').strip() or '—'}",
+        f"Görünen metin: {(visible_text or '').strip() or '—'}",
+        f"Etiketler: {tag_line}",
+    ]
+    if asset_type == "video":
+        lines.append(
+            "Not: Bu özet yalnızca örneklenmiş karelerden üretilmiştir; "
+            "videonun tamamı anlaşılmış sayılmaz."
+        )
+        lines.append(f"Örneklenen kare sayısı: {max(0, int(frame_count))}")
+    body = "\n".join(lines)
+    return body[:MAX_SOURCE_CHARS]
+
+
+async def media_observation_status(
+    db: AsyncSession,
+    claims: dict[str, Any],
+    *,
+    business_id,
+    asset_id,
+) -> dict[str, Any]:
+    """Read-only observation status for authenticated Business actors.
+
+    Never enqueues vision work and never returns private media bytes.
+    """
+    user = await svc.actor(db, claims)
+    await svc.access(db, business_id, user.id, "viewer")
+    from backend.services.business_yansi import media_observations as observe
+    from backend.services.business_yansi.observation_lookup import ready_observation_for_asset
+    from sqlalchemy import select as sa_select
+    from backend.models.business_media_observations import BusinessMediaObservation as Observation
+    from backend.models.business_media_observations import BusinessMediaObservationFrame as Frame
+
+    asset = await db.get(BusinessBrandAsset, uid(asset_id))
+    if asset is None or asset.business_id != uid(business_id):
+        fail("asset_not_found", 404)
+    if (asset.asset_type or "") not in {"image", "video"}:
+        return {
+            "assetId": str(asset.id).lower(),
+            "assetType": asset.asset_type,
+            "status": "unavailable",
+            "reason": "unsupported_asset_type",
+            "observationsEnabled": observe.enabled(),
+            "analyzerReady": observe.analyzer_ready(),
+            "fullVideoUnderstood": False,
+        }
+    if not observe.enabled():
+        return {
+            "assetId": str(asset.id).lower(),
+            "assetType": asset.asset_type,
+            "status": "unavailable",
+            "reason": "observations_disabled",
+            "observationsEnabled": False,
+            "analyzerReady": observe.analyzer_ready(),
+            "fullVideoUnderstood": False,
+        }
+    if not observe.analyzer_ready():
+        return {
+            "assetId": str(asset.id).lower(),
+            "assetType": asset.asset_type,
+            "status": "unavailable",
+            "reason": "vision_model_unconfigured",
+            "observationsEnabled": True,
+            "analyzerReady": False,
+            "fullVideoUnderstood": False,
+        }
+
+    ready = await ready_observation_for_asset(db, business_id, asset)
+    if ready is not None:
+        return {
+            "assetId": str(asset.id).lower(),
+            "assetType": asset.asset_type,
+            "status": "ready",
+            "observationsEnabled": True,
+            "analyzerReady": True,
+            "summary": ready.summary,
+            "tags": list(ready.tags),
+            "visibleText": ready.visible_text,
+            "frameCount": len(ready.frames),
+            "fullVideoUnderstood": False,
+            "observationId": str(ready.id).lower(),
+            "analyzerProfile": ready.analyzer_profile,
+            "aiObservationsAreVerifiedFacts": False,
+        }
+
+    digest = observe.content_sha_from_locator(getattr(asset, "locator", None))
+    profile = observe.active_profile()
+    row = None
+    if digest:
+        row = await db.scalar(
+            sa_select(Observation).where(
+                Observation.business_id == uid(business_id),
+                Observation.asset_id == uid(asset_id),
+                Observation.analyzer_profile == profile,
+                Observation.content_sha256 == digest,
+            )
+        )
+    if row is None:
+        return {
+            "assetId": str(asset.id).lower(),
+            "assetType": asset.asset_type,
+            "status": "pending",
+            "reason": "not_enqueued",
+            "observationsEnabled": True,
+            "analyzerReady": True,
+            "fullVideoUnderstood": False,
+        }
+    frame_count = int(
+        await db.scalar(
+            sa_select(func.count())
+            .select_from(Frame)
+            .where(Frame.observation_id == row.id, Frame.business_id == uid(business_id))
+        )
+        or 0
+    )
+    return {
+        "assetId": str(asset.id).lower(),
+        "assetType": asset.asset_type,
+        "status": row.status,
+        "observationsEnabled": True,
+        "analyzerReady": True,
+        "summary": row.summary if row.status == "ready" else None,
+        "tags": list(row.tags or []) if row.status == "ready" else [],
+        "visibleText": row.visible_text if row.status == "ready" else None,
+        "frameCount": frame_count if row.status == "ready" else None,
+        "errorCode": row.error_code,
+        "fullVideoUnderstood": False,
+        "observationId": str(row.id).lower(),
+        "analyzerProfile": row.analyzer_profile,
+        "aiObservationsAreVerifiedFacts": False,
+    }
+
+
+async def bind_ready_media_observations(
+    db: AsyncSession,
+    claims: dict[str, Any],
+    *,
+    business_id,
+    asset_ids: list[str] | None = None,
+    title: str | None = None,
+    allow_fixture: bool = False,
+    skip_missing: bool = True,
+    operation_id: str | None = None,
+) -> dict[str, Any]:
+    """Bind ready media observations as private knowledge pins (authorized evidence).
+
+    Creator instructions stay outside this path. Observations are labeled machine
+    notes and are never verified brand facts. Missing/failed rows are reported;
+    when skip_missing=True they do not block binding of ready ones.
+    """
+    assert_simple_creation_enabled(allow_fixture=allow_fixture)
+    user = await svc.actor(db, claims)
+    brand = await _assert_business_prepare_context(db, business_id, user.id)
+    from backend.services.business_activation import assert_business_final_ux_rollout_for_write
+    from backend.services.business_yansi.observation_lookup import ready_observation_for_asset
+
+    assert_business_final_ux_rollout_for_write(brand)
+
+    key: str | None = None
+    if operation_id is not None and str(operation_id).strip():
+        key = validate_idempotency_key(str(operation_id).strip())
+
+    ids = [str(x).lower() for x in (asset_ids or []) if str(x).strip()]
+    if not ids:
+        fail("no_observation_assets", 422)
+
+    request_digest = canonical_request_digest(
+        {
+            "businessId": str(uid(business_id)).lower(),
+            "principalUserId": str(uid(user.id)).lower(),
+            "assetIds": ids,
+            "title": (title or "").strip(),
+            "skipMissing": bool(skip_missing),
+            "kind": "bind_ready_media_observations",
+        }
+    )
+
+    if key:
+        existing_receipt = await db.scalar(
+            select(ProvisioningReceipt).where(
+                ProvisioningReceipt.operation_namespace == NS_BUSINESS_DIRECT_BIND_OBS,
+                ProvisioningReceipt.principal_user_id == uid(user.id),
+                ProvisioningReceipt.idempotency_key == key,
+            )
+        )
+        if existing_receipt is not None:
+            if str(existing_receipt.business_id) != str(uid(business_id)):
+                fail("prepare_idempotency_conflict", 409)
+            if str(existing_receipt.request_digest) != request_digest:
+                fail("prepare_idempotency_conflict", 409)
+            payload = dict(existing_receipt.result_payload or {})
+            payload["operationId"] = key
+            payload["idempotent"] = True
+            return payload
+
+    prepared: list[dict[str, Any]] = []
+    knowledge_pins: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    created_rows: list[Any] = []
+
+    try:
+        await svc._lock_business_row(db, business_id)
+        for raw_id in ids:
+            asset = await db.get(BusinessBrandAsset, uid(raw_id))
+            if asset is None or asset.business_id != uid(business_id):
+                fail("asset_not_found", 404)
+            snap = await ready_observation_for_asset(db, business_id, asset)
+            if snap is None:
+                item = {
+                    "assetId": str(asset.id).lower(),
+                    "status": "not_ready",
+                    "reason": "observation_not_ready",
+                }
+                skipped.append(item)
+                if not skip_missing:
+                    fail("observation_not_ready", 409)
+                continue
+            body = _observation_knowledge_body(
+                asset=asset,
+                summary=snap.summary,
+                tags=snap.tags,
+                visible_text=snap.visible_text,
+                frame_count=len(snap.frames),
+                asset_type=str(asset.asset_type or "image"),
+            )
+            passages = bounded_passage_preview(body)
+            if not passages:
+                skipped.append(
+                    {
+                        "assetId": str(asset.id).lower(),
+                        "status": "not_ready",
+                        "reason": "observation_no_bounded_passages",
+                    }
+                )
+                if not skip_missing:
+                    fail("source_no_bounded_passages", 422)
+                continue
+            label = (title or "").strip() or f"Medya gözlemi ({(asset.title or 'varlık')[:80]})"
+            row = await svc.create_knowledge(
+                db,
+                business_id,
+                user.id,
+                {
+                    "title": label[:200],
+                    "category": OBSERVATION_SOURCE_CATEGORY,
+                    "content": body,
+                    "source": f"business_simple:media_observation:{str(asset.id).lower()}",
+                    "publicAllowed": False,
+                },
+                commit=False,
+            )
+            created_rows.append(row)
+            pin = {
+                "knowledgeVersionId": str(row.id).lower(),
+                "expectedRevision": int(row.revision),
+            }
+            knowledge_pins.append(pin)
+            prepared.append(
+                {
+                    "kind": "media_observation",
+                    "assetId": str(asset.id).lower(),
+                    "observationId": str(snap.id).lower(),
+                    "knowledgeVersionId": str(row.id).lower(),
+                    "revision": int(row.revision),
+                    "publicAllowed": False,
+                    "aiObservationsAreVerifiedFacts": False,
+                    "fullVideoUnderstood": False,
+                    "sourceUsageAllowed": True,
+                    "sourceViewingAllowed": False,
+                    "publicOriginalExposed": False,
+                }
+            )
+
+        result = {
+            "businessId": str(uid(business_id)),
+            "preparedSources": prepared,
+            "knowledgeSourcePins": knowledge_pins,
+            "skipped": skipped,
+            "knowledgePoolMandatory": False,
+            "paidOcrUsed": False,
+            "paidAiUsed": False,
+            "operationId": key,
+            "idempotent": False,
+            "aiObservationsAreVerifiedFacts": False,
+            "sourcePermissionModel": {
+                "usageViaPins": True,
+                "viewRequiresPublicAllowed": True,
+                "simpleSourcesPublicAllowed": False,
+                "observationsAreVerifiedFacts": False,
+            },
+        }
+
+        if key:
+            db.add(
+                ProvisioningReceipt(
+                    id=uuid.uuid4(),
+                    operation_namespace=NS_BUSINESS_DIRECT_BIND_OBS,
+                    principal_user_id=user.id,
+                    idempotency_key=key,
+                    request_digest=request_digest,
+                    result_payload=result,
+                    organization_id=uid(business_id),
+                    business_id=uid(business_id),
+                )
+            )
+
+        try:
+            await db.commit()
+        except IntegrityError:
+            await db.rollback()
+            if not key:
+                raise
+            raced = await db.scalar(
+                select(ProvisioningReceipt).where(
+                    ProvisioningReceipt.operation_namespace == NS_BUSINESS_DIRECT_BIND_OBS,
+                    ProvisioningReceipt.principal_user_id == uid(user.id),
+                    ProvisioningReceipt.idempotency_key == key,
+                )
+            )
+            if raced is None or str(raced.request_digest) != request_digest:
+                fail("prepare_idempotency_conflict", 409)
+            if str(raced.business_id) != str(uid(business_id)):
+                fail("prepare_idempotency_conflict", 409)
+            payload = dict(raced.result_payload or {})
+            payload["operationId"] = key
+            payload["idempotent"] = True
+            return payload
+
+        if created_rows:
+            from sqlalchemy.ext.asyncio import async_sessionmaker
+
+            async_engine = db.bind
+            if async_engine is None:
+                await svc._sync_knowledge_index(db, list(created_rows))
+            else:
+                version_ids = [row.id for row in created_rows]
+                SyncSession = async_sessionmaker(async_engine, expire_on_commit=False)
+                async with SyncSession() as sync_db:
+                    versions = []
+                    for vid in version_ids:
+                        loaded = await sync_db.get(Knowledge, vid)
+                        if loaded is not None:
+                            versions.append(loaded)
+                    if versions:
+                        await svc._sync_knowledge_index(sync_db, versions)
+    except Exception:
+        await db.rollback()
+        raise
+
+    return result
 
 
 def simple_creation_contract() -> dict[str, Any]:

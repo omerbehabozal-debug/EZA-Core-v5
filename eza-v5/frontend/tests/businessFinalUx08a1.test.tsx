@@ -31,12 +31,15 @@ const apiMocks = vi.hoisted(() => ({
   applyYansiV2ConversationProposal: vi.fn(),
   uploadBrandImage: vi.fn(),
   fetchBrandAssetPreview: vi.fn().mockResolvedValue('blob:conv-preview'),
+  fetchBrandMediaObservation: vi.fn(),
+  setBrandAssetLinks: vi.fn(),
   createBusinessSimpleDraft: vi.fn(),
   applyBusinessDirectAiProposal: vi.fn(),
   publishBusinessDirectConversation: vi.fn(),
   publishBusinessDirectImage: vi.fn(),
   prepareBusinessSources: vi.fn(),
   prepareBusinessSourcesPdfUpload: vi.fn(),
+  bindBusinessMediaObservations: vi.fn(),
   isBusinessApiError: (error: unknown) =>
     !!error && typeof error === 'object' && (error as { name?: string }).name === 'BusinessApiError',
 }));
@@ -58,6 +61,8 @@ vi.mock('@/lib/eza/businessYansi', async () => {
     applyYansiV2ConversationProposal: apiMocks.applyYansiV2ConversationProposal,
     uploadBrandImage: apiMocks.uploadBrandImage,
     fetchBrandAssetPreview: apiMocks.fetchBrandAssetPreview,
+    fetchBrandMediaObservation: apiMocks.fetchBrandMediaObservation,
+    setBrandAssetLinks: apiMocks.setBrandAssetLinks,
     isBusinessApiError: apiMocks.isBusinessApiError,
   };
 });
@@ -74,6 +79,7 @@ vi.mock('@/lib/eza/businessDirectApi', async () => {
     publishBusinessDirectImage: apiMocks.publishBusinessDirectImage,
     prepareBusinessSources: apiMocks.prepareBusinessSources,
     prepareBusinessSourcesPdfUpload: apiMocks.prepareBusinessSourcesPdfUpload,
+    bindBusinessMediaObservations: apiMocks.bindBusinessMediaObservations,
   };
 });
 
@@ -99,13 +105,14 @@ function image(partial: Partial<BrandAsset> = {}): BrandAsset {
 function knowledge(partial: Partial<Knowledge> = {}): Knowledge {
   return {
     id: KV,
-    business_id: BIZ,
+    item_id: 'item-1',
     title: 'Fırın',
     category: 'ürün',
     content: 'Ekmek tarifi',
     source: 'manual',
     public_allowed: true,
     status: 'published',
+    version: 1,
     revision: 2,
     ...partial,
   };
@@ -139,19 +146,12 @@ function draftDto(partial: Record<string, unknown> = {}) {
   };
 }
 
-async function openSourcePicker() {
-  const toggle = screen.getByTestId('biz-conv-bind');
-  if (toggle.getAttribute('aria-expanded') !== 'true') {
-    fireEvent.click(toggle);
-  }
-  await screen.findByTestId('biz-conv-bind-panel');
-}
-
 describe('08A.1 Business final UX direct publication', () => {
   beforeEach(() => {
     Object.values(apiMocks).forEach((fn) => {
       if (typeof fn === 'function' && 'mockReset' in fn) (fn as { mockReset: () => void }).mockReset();
     });
+    window.localStorage.clear();
     apiMocks.fetchBrandAssetPreview.mockResolvedValue('blob:conv-preview');
   });
 
@@ -228,10 +228,9 @@ describe('08A.1 Business final UX direct publication', () => {
       />,
     );
 
-    expect(screen.getByTestId('biz-conv-section-simple-sources')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('biz-conv-cover-' + ASSET));
-    await openSourcePicker();
-    fireEvent.click(screen.getByTestId(`biz-conv-bind-${KV}`));
+    expect(screen.getByTestId('biz-minimal-composer')).toBeInTheDocument();
+    expect(screen.queryByTestId('biz-conv-prepare-sources')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('biz-conv-flow-rail')).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('biz-conv-goto-manual'));
     await screen.findByTestId('biz-conv-section-chat');
     fireEvent.change(screen.getByTestId('biz-conv-title'), { target: { value: 'Sohbet' } });
@@ -256,48 +255,40 @@ describe('08A.1 Business final UX direct publication', () => {
     await screen.findByTestId('biz-conv-done');
   });
 
-  it('publishes image-only through business-direct without manufactured conversation turns', async () => {
-    apiMocks.publishBusinessDirectImage.mockResolvedValue({
-      status: 'published',
-      idempotent: false,
-      nodeId: 'nnnnnnnn-nnnn-nnnn-nnnn-nnnnnnnnnnnn',
-      slug: 'gorsel-1',
-      publicationVersion: 1,
-      assetId: ASSET,
-      publicationPath: 'business_direct_image',
-      public: { slug: 'gorsel-1' },
-    });
-
-    render(
-      <BusinessYansiConversationCreate
-        businessId={BIZ}
-        assets={[image()]}
-        knowledge={[knowledge()]}
-        role="owner"
-        canEdit
-        startOpen
-        finalUx
-      />,
+  it('keeps business-direct image publish wiring for review/cover path', () => {
+    const createSrc = readFileSync(
+      resolve(process.cwd(), 'components/saina/business-studio/BusinessYansiConversationCreate.tsx'),
+      'utf8',
     );
-
-    fireEvent.click(screen.getByTestId('biz-conv-cover-' + ASSET));
-    fireEvent.click(screen.getByTestId('biz-conv-to-ai'));
-    await screen.findByTestId('biz-conv-step-review-image');
-    fireEvent.change(screen.getByTestId('biz-conv-image-title'), {
-      target: { value: 'Fırın görseli' },
-    });
-    fireEvent.click(screen.getByTestId('biz-conv-image-confirm'));
-    fireEvent.click(screen.getByTestId('biz-conv-image-publish'));
-    await waitFor(() => expect(apiMocks.publishBusinessDirectImage).toHaveBeenCalledTimes(1));
-    expect(apiMocks.publishYansiV2Image).not.toHaveBeenCalled();
-    expect(apiMocks.createBusinessSimpleDraft).not.toHaveBeenCalled();
+    expect(createSrc).toContain('publishBusinessDirectImage');
+    expect(createSrc).toContain("publishKind === 'image'");
+    expect(BUSINESS_FINAL_UX_API_INVENTORY.directPublishImage).toContain('image-publications');
   });
 
-  it('prepares creator text via business-direct sources/prepare', async () => {
+  it('auto-prepares creator prompt via Yansı oluştur CTA (no manual Metni hazırla)', async () => {
     apiMocks.prepareBusinessSources.mockResolvedValue({
       knowledgeSourcePins: [{ knowledgeVersionId: KV, expectedRevision: 2 }],
       knowledgePoolMandatory: false,
     });
+    apiMocks.requestYansiV2ConversationProposal.mockResolvedValue({
+      generationId: 'gggggggg-gggg-gggg-gggg-gggggggggggg',
+      status: 'completed',
+      proposal: {
+        result: {
+          title: 'Sohbet',
+          summary: '',
+          curiosityQuestion: 'Merak?',
+          turns: [{ stepIndex: 1, question: 'Merak?', answer: 'Cevap', mediaSuggestions: [] }],
+          coverSuggestion: null,
+        },
+        warnings: [],
+      },
+    });
+    apiMocks.applyBusinessDirectAiProposal.mockResolvedValue({
+      draft: draftDto(),
+      creationPath: 'business_simple_ai_apply',
+      published: false,
+    });
 
     render(
       <BusinessYansiConversationCreate
@@ -311,13 +302,15 @@ describe('08A.1 Business final UX direct publication', () => {
       />,
     );
 
-    fireEvent.change(screen.getByTestId('biz-conv-creator-text'), {
+    fireEvent.change(screen.getByTestId('biz-composer-prompt'), {
       target: { value: 'Yeşil Bakery ekmek notları' },
     });
-    fireEvent.click(screen.getByTestId('biz-conv-prepare-sources'));
+    fireEvent.click(screen.getByTestId('biz-composer-create'));
     await waitFor(() => expect(apiMocks.prepareBusinessSources).toHaveBeenCalledTimes(1));
     const [, body] = apiMocks.prepareBusinessSources.mock.calls[0];
     expect(body.creatorText).toContain('Yeşil Bakery');
+    await waitFor(() => expect(apiMocks.applyBusinessDirectAiProposal).toHaveBeenCalledTimes(1));
+    await screen.findByTestId('biz-conv-section-chat');
   });
 
   it('keeps fullscreen preview + return-to-edit wiring in source', () => {

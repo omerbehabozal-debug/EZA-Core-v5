@@ -492,6 +492,14 @@ async def confirm_brand_asset_links(business_id:uuid.UUID,asset_id:uuid.UUID,bod
     user=await svc.actor(db,claims)
     row=await assets.set_links(db,business_id,user.id,asset_id,body.knowledgeVersionIds,body.revision)
     return await _asset_view(db,business_id,row.id)
+@router.get('/{business_id}/assets/{asset_id}/observation')
+async def asset_media_observation(business_id:uuid.UUID,asset_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_current_user)):
+    """Read-only media observation status for Business create orchestration (08A.9).
+
+    Never returns private bytes, never enqueues vision, never invents ready summaries.
+    """
+    from backend.services import business_simple_creation as simple
+    return await simple.media_observation_status(db,claims,business_id=business_id,asset_id=asset_id)
 @router.get('/{business_id}/assets/{asset_id}/cover-job')
 async def cover_job(business_id:uuid.UUID,asset_id:uuid.UUID,db=Depends(get_db),claims=Depends(get_current_user)):
     """Preparation status. No storage key and no playback URL."""

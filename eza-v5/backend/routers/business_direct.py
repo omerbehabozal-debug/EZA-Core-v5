@@ -49,6 +49,14 @@ class PrepareSourcesBody(BaseModel):
     allowFixture: bool = False
 
 
+class BindObservationsBody(BaseModel):
+    assetIds: list[uuid.UUID] = Field(default_factory=list, max_length=32)
+    title: Optional[str] = Field(default=None, max_length=200)
+    skipMissing: bool = True
+    idempotencyKey: Optional[str] = Field(default=None, min_length=8, max_length=128)
+    allowFixture: bool = False
+
+
 class SimpleDraftBody(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     summary: Optional[str] = Field(default=None, max_length=500)
@@ -144,6 +152,30 @@ async def prepare_sources(
         existing_knowledge_version_ids=[str(x) for x in body.existingKnowledgeVersionIds],
         brand_asset_ids=[str(x) for x in body.brandAssetIds],
         allow_fixture=resolve_allow_fixture(bool(body.allowFixture)),
+    )
+
+
+@router.post("/{business_id}/sources/bind-observations")
+async def bind_observations(
+    business_id: uuid.UUID,
+    body: BindObservationsBody,
+    db: AsyncSession = Depends(get_db),
+    claims: dict[str, Any] = Depends(get_current_user),
+) -> dict[str, Any]:
+    """Bind ready Business media observations as private knowledge pins.
+
+    Creator prompt stays on prepare/creatorText. Observations are labeled
+    machine notes (not verified brand facts). Does not enqueue vision work.
+    """
+    return await simple.bind_ready_media_observations(
+        db,
+        claims,
+        business_id=business_id,
+        asset_ids=[str(x) for x in body.assetIds],
+        title=body.title,
+        skip_missing=bool(body.skipMissing),
+        allow_fixture=resolve_allow_fixture(bool(body.allowFixture)),
+        operation_id=(body.idempotencyKey or "").strip() or None,
     )
 
 

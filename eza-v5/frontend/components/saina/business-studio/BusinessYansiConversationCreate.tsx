@@ -10,9 +10,11 @@ import {
   type BrandAsset,
   type Knowledge,
   BRAND_LIBRARY_IMAGE_MAX_BYTES,
+  STORED_VIDEO_MAX_BYTES,
   applyYansiV2ConversationProposal,
   createYansiV2ConversationDraft,
   fetchBrandAssetPreview,
+  fetchBrandMediaObservation,
   getYansiV2ConversationDraft,
   isBusinessApiError,
   isSuccessYansiV2ProposalStatus,
@@ -22,8 +24,10 @@ import {
   publishYansiV2Image,
   requestYansiV2ConversationProposal,
   reviseYansiV2ConversationDraft,
+  setBrandAssetLinks,
   transitionYansiV2ConversationDraft,
   uploadBrandImage,
+  uploadBrandVideo,
   yansiV2PublicHref,
   type YansiV2ConversationDraftDto,
   type YansiV2ConversationProposalDto,
@@ -32,12 +36,32 @@ import {
 } from '@/lib/eza/businessYansi';
 import {
   applyBusinessDirectAiProposal,
+  bindBusinessMediaObservations,
   createBusinessSimpleDraft,
   prepareBusinessSources,
   prepareBusinessSourcesPdfUpload,
   publishBusinessDirectConversation,
   publishBusinessDirectImage,
 } from '@/lib/eza/businessDirectApi';
+import {
+  buildObservationGate,
+  buildProposeTopicHint,
+  collectBrandAssetIds,
+  collectPrepareKnowledgeIds,
+  mediaAttachmentsRequiringObservation,
+  newComposerLocalId,
+  pendingUploadAttachments,
+  pdfAttachments,
+  progressForPhase,
+  resolveMediaAssetId,
+  waitForRequiredObservations,
+  type ComposerAttachment,
+  type ObservationGate,
+  type ObservationView,
+  type OrchestratorProgress,
+} from '@/lib/eza/business/minimalCreateOrchestrator';
+import type { ComposerPlusAction } from './ComposerPlusMenu';
+import MinimalYansiComposer from './MinimalYansiComposer';
 import {
   addTurn,
   applyServerDraft,
@@ -267,6 +291,9 @@ export default function BusinessYansiConversationCreate({
 }: Props) {
   const formId = useId();
   const uploadInputId = useId();
+  const composerPhotoInputId = useId();
+  const composerVideoInputId = useId();
+  const composerPdfInputId = useId();
   const isOwner = role === 'owner';
   const isViewer = role === 'viewer';
   const images = useMemo(() => publishableImageAssets(assets), [assets]);
@@ -300,6 +327,12 @@ export default function BusinessYansiConversationCreate({
   const [editLocked, setEditLocked] = useState(false);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
   const [coverPickerOpen, setCoverPickerOpen] = useState(false);
+  /** 08A.9 minimal composer (FINAL_UX). */
+  const [composerAttachments, setComposerAttachments] = useState<ComposerAttachment[]>([]);
+  const [orchestratorProgress, setOrchestratorProgress] = useState<OrchestratorProgress | null>(null);
+  const [observationGate, setObservationGate] = useState<ObservationGate | null>(null);
+  const [libraryPickerOpen, setLibraryPickerOpen] = useState(false);
+  const [knowledgePickerOpen, setKnowledgePickerOpen] = useState(false);
   /** True after this session (or hydrate) observed an approval — survives revise clearing approved*. */
   const [sawApproved, setSawApproved] = useState(false);
   const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
@@ -307,10 +340,14 @@ export default function BusinessYansiConversationCreate({
   /** Same logical PDF upload reuses this key; a new File selection gets a new key. */
   const preparePdfOpKeyRef = useRef<string | null>(null);
   const preparePdfFileKeyRef = useRef<string | null>(null);
+  const prepareTextOpKeyRef = useRef<string | null>(null);
+  const bindObsOpKeyRef = useRef<string | null>(null);
   const proposeKeyRef = useRef(newIdempotencyKey('v2prop'));
   const actionLock = useRef(false);
   const publishGuardRef = useRef(false);
   const proposeAbortRef = useRef<AbortController | null>(null);
+  const minimalAbortRef = useRef<AbortController | null>(null);
+  const skipObservationIdsRef = useRef<Set<string>>(new Set());
   const resumeHandledRef = useRef<string | null>(null);
 
   const preview = useMemo(
@@ -521,6 +558,8 @@ export default function BusinessYansiConversationCreate({
     // or the Yansılarım index — only the in-progress workspace + localStorage scratch.
     proposeAbortRef.current?.abort();
     proposeAbortRef.current = null;
+    minimalAbortRef.current?.abort();
+    minimalAbortRef.current = null;
     setFlowStep(1);
     setPhase('compose');
     setError(null);
@@ -544,14 +583,26 @@ export default function BusinessYansiConversationCreate({
     setEditLocked(false);
     setCoverPreviewUrl(null);
     setHydrateBusy(false);
+    setOrchestratorProgress(null);
+    setObservationGate(null);
+    setLibraryPickerOpen(false);
+    setKnowledgePickerOpen(false);
+    skipObservationIdsRef.current = new Set();
     actionLock.current = false;
     idempotencyRef.current = newIdempotencyKey('publish');
     proposeKeyRef.current = newIdempotencyKey('v2prop');
+    prepareTextOpKeyRef.current = null;
+    bindObsOpKeyRef.current = null;
     if (!keepInputs) {
       const empty = emptyConversationLocalDraft();
       setDraft(empty);
       clearConversationDraftStorage(businessId);
       setDirty(false);
+      setCreatorText('');
+      for (const att of composerAttachments) {
+        if (att.previewUrl?.startsWith('blob:')) revokeObjectUrl(att.previewUrl);
+      }
+      setComposerAttachments([]);
     }
   }
 
@@ -929,6 +980,424 @@ export default function BusinessYansiConversationCreate({
     }
   }
 
+  function mergePreparedPins(
+    prepared: { knowledgeSourcePins?: unknown },
+    baseIds: string[],
+  ): string[] {
+    const pins = Array.isArray(prepared.knowledgeSourcePins) ? prepared.knowledgeSourcePins : [];
+    const ids = pins
+      .map((p) => String((p as { knowledgeVersionId?: string }).knowledgeVersionId || ''))
+      .filter(Boolean);
+    return Array.from(new Set([...baseIds, ...ids]));
+  }
+
+  async function pollObservationView(assetId: string): Promise<ObservationView> {
+    const dto = await fetchBrandMediaObservation(businessId, assetId);
+    const status = String(dto.status || 'pending') as ObservationView['status'];
+    return {
+      assetId,
+      status:
+        status === 'ready' ||
+        status === 'failed' ||
+        status === 'queued' ||
+        status === 'running' ||
+        status === 'unavailable' ||
+        status === 'pending'
+          ? status
+          : 'pending',
+      observationsEnabled: dto.observationsEnabled,
+      analyzerReady: dto.analyzerReady,
+      summary: dto.summary,
+      tags: dto.tags,
+      visibleText: dto.visibleText,
+      assetType: dto.assetType,
+      frameCount: dto.frameCount,
+      fullVideoUnderstood: false,
+      errorCode: dto.errorCode,
+      reason: dto.reason,
+    };
+  }
+
+  function handleComposerPlusAction(action: ComposerPlusAction) {
+    if (action === 'photo') {
+      document.getElementById(composerPhotoInputId)?.click();
+      return;
+    }
+    if (action === 'video') {
+      document.getElementById(composerVideoInputId)?.click();
+      return;
+    }
+    if (action === 'file') {
+      document.getElementById(composerPdfInputId)?.click();
+      return;
+    }
+    if (action === 'library') {
+      setLibraryPickerOpen(true);
+      return;
+    }
+    if (action === 'knowledge') {
+      setKnowledgePickerOpen(true);
+      setSourcesOpen(true);
+    }
+  }
+
+  function addComposerFiles(kind: 'image' | 'video' | 'pdf', fileList: FileList | null) {
+    const file = fileList?.[0];
+    if (!file) return;
+    if (kind === 'image' && !isLibraryImageFile(file)) {
+      setError('Yalnızca PNG, JPEG veya WebP görseller yüklenebilir.');
+      return;
+    }
+    if (kind === 'image' && file.size > BRAND_LIBRARY_IMAGE_MAX_BYTES) {
+      setError('Görsel dosyası çok büyük (en fazla 15 MB).');
+      return;
+    }
+    if (kind === 'video' && !file.type.startsWith('video/')) {
+      setError('Yalnızca video dosyaları yüklenebilir.');
+      return;
+    }
+    if (kind === 'video' && file.size > STORED_VIDEO_MAX_BYTES) {
+      setError('Video dosyası çok büyük (en fazla 40 MB).');
+      return;
+    }
+    if (kind === 'pdf' && !(file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf'))) {
+      setError('Yalnızca PDF dosyaları yüklenebilir (OCR yok).');
+      return;
+    }
+    const previewUrl =
+      kind === 'image' || kind === 'video'
+        ? typeof URL !== 'undefined' && typeof URL.createObjectURL === 'function'
+          ? URL.createObjectURL(file)
+          : null
+        : null;
+    const next: ComposerAttachment = {
+      localId: newComposerLocalId(kind),
+      kind,
+      label: file.name,
+      file,
+      previewUrl,
+    };
+    setComposerAttachments((prev) => [...prev, next]);
+    setError(null);
+  }
+
+  function addLibraryAttachment(assetId: string) {
+    const asset = assets.find((row) => row.id === assetId);
+    if (!asset) return;
+    if (composerAttachments.some((a) => a.assetId === assetId || a.uploadedAssetId === assetId)) {
+      setLibraryPickerOpen(false);
+      return;
+    }
+    const kind: ComposerAttachment['kind'] =
+      asset.asset_type === 'video' ? 'video' : asset.asset_type === 'image' ? 'library' : 'library';
+    setComposerAttachments((prev) => [
+      ...prev,
+      {
+        localId: newComposerLocalId('lib'),
+        kind: kind === 'video' ? 'video' : 'library',
+        label: asset.title || 'Kütüphane',
+        assetId: asset.id,
+        assetRevision: asset.revision,
+      },
+    ]);
+    setLibraryPickerOpen(false);
+  }
+
+  function addKnowledgeAttachment(knowledgeVersionId: string) {
+    const row = knowledge.find((k) => k.id === knowledgeVersionId);
+    if (!row) return;
+    if (composerAttachments.some((a) => a.knowledgeVersionId === knowledgeVersionId)) {
+      setKnowledgePickerOpen(false);
+      return;
+    }
+    setComposerAttachments((prev) => [
+      ...prev,
+      {
+        localId: newComposerLocalId('kb'),
+        kind: 'knowledge',
+        label: row.title || 'Bilgi',
+        knowledgeVersionId,
+      },
+    ]);
+    const nextIds = draft.linkedKnowledgeIds.includes(knowledgeVersionId)
+      ? draft.linkedKnowledgeIds
+      : [...draft.linkedKnowledgeIds, knowledgeVersionId];
+    persist({ ...draft, linkedKnowledgeIds: nextIds });
+    setKnowledgePickerOpen(false);
+  }
+
+  /**
+   * 08A.9 — single CTA orchestration for FINAL_UX minimal composer.
+   * prepare → uploads/links → wait observations → bind as evidence → propose → apply → review.
+   */
+  async function runMinimalCreate(opts: { skipObservationAssetIds?: string[] } = {}) {
+    if (!finalUx) return;
+    const prompt = creatorText.trim();
+    if (!prompt) {
+      setError('Yansı oluşturmak için bir istem yazın.');
+      return;
+    }
+    if (actionLock.current || busy || aiBusy || hydrateBusy || editLocked) return;
+
+    const skipSet = new Set([
+      ...Array.from(skipObservationIdsRef.current),
+      ...(opts.skipObservationAssetIds || []),
+    ]);
+    skipObservationIdsRef.current = skipSet;
+
+    minimalAbortRef.current?.abort();
+    const abort = new AbortController();
+    minimalAbortRef.current = abort;
+    proposeAbortRef.current = abort;
+
+    setObservationGate(null);
+    setError(null);
+    setAiBusy(true);
+    setPrepareBusy(true);
+    setPhase('busy');
+    setTopicHint(buildProposeTopicHint(prompt));
+
+    let workingAttachments = [...composerAttachments];
+    let linkedIds = [...draft.linkedKnowledgeIds];
+    let coverAssetId = draft.coverAssetId || '';
+
+    try {
+      // 1) Upload pending image/video once (retry-safe via uploadedAssetId).
+      const pending = pendingUploadAttachments(workingAttachments);
+      if (pending.length) {
+        setOrchestratorProgress(progressForPhase('uploading', `${pending.length} medya`));
+        for (const att of pending) {
+          if (abort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+          if (!att.file) continue;
+          if (att.kind === 'image') {
+            const saved = await uploadBrandImage(businessId, att.file, {
+              title: att.label.replace(/\.[^.]+$/, '').slice(0, 120) || 'Görsel',
+              publicAllowed: true,
+            });
+            workingAttachments = workingAttachments.map((row) =>
+              row.localId === att.localId
+                ? { ...row, uploadedAssetId: saved.id, uploadedRevision: saved.revision, assetId: saved.id }
+                : row,
+            );
+            if (!coverAssetId) coverAssetId = saved.id;
+          } else if (att.kind === 'video') {
+            const saved = await uploadBrandVideo(businessId, att.file, {
+              title: att.label.replace(/\.[^.]+$/, '').slice(0, 120) || 'Video',
+              publicAllowed: true,
+              coverPreparation: 'manual',
+            });
+            workingAttachments = workingAttachments.map((row) =>
+              row.localId === att.localId
+                ? { ...row, uploadedAssetId: saved.id, uploadedRevision: saved.revision, assetId: saved.id }
+                : row,
+            );
+          }
+        }
+        setComposerAttachments(workingAttachments);
+        await onAssetsChanged?.();
+      }
+
+      const brandAssetIds = collectBrandAssetIds(workingAttachments);
+      if (!coverAssetId) {
+        const firstImage = workingAttachments.find(
+          (a) =>
+            (a.kind === 'image' || a.kind === 'library') &&
+            resolveMediaAssetId(a),
+        );
+        if (firstImage) coverAssetId = resolveMediaAssetId(firstImage) || '';
+      }
+
+      // 2) Prepare creator text (+ optional knowledge picks + brand asset refs). PDFs separate.
+      setOrchestratorProgress(progressForPhase('preparing'));
+      if (!prepareTextOpKeyRef.current) {
+        prepareTextOpKeyRef.current = newIdempotencyKey('prep');
+      }
+      const pdfs = pdfAttachments(workingAttachments);
+      let prepared;
+      if (pdfs[0]?.file) {
+        const pdf = pdfs[0].file;
+        const fileKey = `${pdf.name}:${pdf.size}:${pdf.lastModified}`;
+        if (preparePdfFileKeyRef.current !== fileKey || !preparePdfOpKeyRef.current) {
+          preparePdfOpKeyRef.current = newIdempotencyKey('prep');
+          preparePdfFileKeyRef.current = fileKey;
+        }
+        prepared = await prepareBusinessSourcesPdfUpload(businessId, {
+          pdf,
+          creatorText: prompt,
+          title: draft.title.trim() || undefined,
+          idempotencyKey: preparePdfOpKeyRef.current,
+        });
+        preparePdfOpKeyRef.current = null;
+        preparePdfFileKeyRef.current = null;
+      } else {
+        prepared = await prepareBusinessSources(businessId, {
+          creatorText: prompt,
+          title: draft.title.trim() || undefined,
+          existingKnowledgeVersionIds: collectPrepareKnowledgeIds(workingAttachments, linkedIds),
+          brandAssetIds,
+        });
+      }
+      linkedIds = mergePreparedPins(prepared, linkedIds);
+      await onKnowledgeChanged?.();
+
+      // 3) Wait for required media observations (honest; bounded).
+      const mediaAtts = mediaAttachmentsRequiringObservation(workingAttachments);
+      const requiredIds = mediaAtts
+        .map((a) => resolveMediaAssetId(a))
+        .filter((id): id is string => Boolean(id))
+        .filter((id) => !skipSet.has(id));
+
+      let observationViews: ObservationView[] = [];
+      if (requiredIds.length) {
+        setOrchestratorProgress(
+          progressForPhase('analyzing', 'Yüklenen görsel/video için özet bekleniyor'),
+        );
+        observationViews = await waitForRequiredObservations(requiredIds, pollObservationView, {
+          signal: abort.signal,
+          onUpdate: (views) => {
+            setOrchestratorProgress(
+              progressForPhase(
+                'analyzing',
+                `${views.filter((v) => v.status === 'ready').length}/${views.length} hazır`,
+              ),
+            );
+          },
+        });
+        const gate = buildObservationGate(observationViews);
+        if (gate) {
+          setObservationGate(gate);
+          setOrchestratorProgress(progressForPhase('observation_gate', gate.message));
+          setPhase('compose');
+          setAiBusy(false);
+          setPrepareBusy(false);
+          persist({ ...draft, linkedKnowledgeIds: linkedIds, coverAssetId });
+          return;
+        }
+
+        // Bind ready observations as authorized private knowledge (not topicHint).
+        const readyIds = observationViews.filter((v) => v.status === 'ready').map((v) => v.assetId);
+        if (readyIds.length) {
+          if (!bindObsOpKeyRef.current) bindObsOpKeyRef.current = newIdempotencyKey('bindobs');
+          const bound = await bindBusinessMediaObservations(businessId, {
+            assetIds: readyIds,
+            title: draft.title.trim() || 'Medya gözlemi',
+            skipMissing: true,
+            idempotencyKey: bindObsOpKeyRef.current,
+          });
+          bindObsOpKeyRef.current = null;
+          linkedIds = mergePreparedPins(bound, linkedIds);
+          await onKnowledgeChanged?.();
+        }
+      }
+
+      // 4) Link assets to prepared knowledge for mediaSuggestions catalog.
+      if (brandAssetIds.length && linkedIds.length) {
+        setOrchestratorProgress(progressForPhase('linking'));
+        for (const assetId of brandAssetIds) {
+          const asset =
+            assets.find((a) => a.id === assetId) ||
+            ({ id: assetId, revision: 1 } as BrandAsset);
+          const revision =
+            workingAttachments.find((a) => resolveMediaAssetId(a) === assetId)?.uploadedRevision ||
+            asset.revision ||
+            1;
+          try {
+            await setBrandAssetLinks(businessId, assetId, {
+              knowledgeVersionIds: linkedIds.slice(0, 32),
+              revision,
+            });
+          } catch {
+            /* linking is best-effort for catalog; generation still uses knowledge pins */
+          }
+        }
+        await onAssetsChanged?.();
+      }
+
+      persist({ ...draft, linkedKnowledgeIds: linkedIds, coverAssetId });
+
+      if (!linkedIds.length) {
+        throw new Error('Hazır bilgi kaynağı oluşmadı. İstemi veya ekleri kontrol edin.');
+      }
+
+      // 5) Propose + apply (reuse existing V2 propose + direct apply). No silent re-propose.
+      setOrchestratorProgress(progressForPhase('proposing'));
+      setAiStatusLabel('Öneri isteniyor…');
+      let job = await requestYansiV2ConversationProposal(businessId, {
+        idempotencyKey: proposeKeyRef.current,
+        sourceVersionIds: linkedIds,
+        topicHint: buildProposeTopicHint(prompt),
+      });
+      setProposalJob(job);
+      if (!isTerminalYansiV2ProposalStatus(job.status)) {
+        setAiStatusLabel('Üretim sürüyor…');
+        job = await pollYansiV2ConversationProposal(businessId, job.generationId, {
+          signal: abort.signal,
+        });
+        setProposalJob(job);
+      }
+      if (job.status === 'blocked' || job.errorCode === 'studio_execution_not_implemented') {
+        throw Object.assign(new Error(conversationErrorMessage({ code: job.errorCode || 'studio_execution_not_implemented' })), {
+          code: job.errorCode,
+        });
+      }
+      if (job.status === 'failed' || !isSuccessYansiV2ProposalStatus(job.status) || !job.proposal?.result) {
+        throw new Error(
+          conversationErrorMessage({
+            code: job.errorCode || (job.proposal?.insufficientSources ? 'studio_insufficient_sources' : 'proposal_not_ready'),
+          }),
+        );
+      }
+
+      setOrchestratorProgress(progressForPhase('applying'));
+      const applied = await applyBusinessDirectAiProposal(businessId, {
+        generationId: job.generationId,
+        ...(draft.draftId && draft.revision != null && !isCurrentDraftImmutable()
+          ? { draftId: draft.draftId, expectedRevision: draft.revision }
+          : {}),
+      });
+      const merged = applyServerDraft(
+        {
+          ...draft,
+          linkedKnowledgeIds: linkedIds,
+          coverAssetId: coverAssetId || draft.coverAssetId,
+          slug: isCurrentDraftImmutable() ? '' : draft.slug,
+        },
+        applied.draft,
+      );
+      persist(merged);
+      setServer(applied.draft);
+      setEditLocked(false);
+      setSawApproved(false);
+      rememberDraft(applied.draft);
+      setDirty(false);
+      setPublishKind('conversation');
+      setFlowStep(3);
+      setPhase('compose');
+      setPreviewTab('experience');
+      setOrchestratorProgress(progressForPhase('review'));
+      setAiStatusLabel('Taslağa uygulandı');
+      setResult(null);
+      setImageResult(null);
+      // New propose key only after successful apply so retries reuse the same job.
+      proposeKeyRef.current = newIdempotencyKey('v2prop');
+      prepareTextOpKeyRef.current = null;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setOrchestratorProgress(progressForPhase('idle'));
+        setPhase('compose');
+        return;
+      }
+      setError(mapErr(err));
+      setOrchestratorProgress(progressForPhase('error'));
+      setPhase('compose');
+    } finally {
+      if (minimalAbortRef.current === abort) minimalAbortRef.current = null;
+      if (proposeAbortRef.current === abort) proposeAbortRef.current = null;
+      setAiBusy(false);
+      setPrepareBusy(false);
+    }
+  }
+
   async function submitReview() {
     await withLock(async () => {
       let current = server;
@@ -1137,9 +1606,11 @@ export default function BusinessYansiConversationCreate({
   const status = server?.status || draft.status;
   const approvalDropped =
     sawApproved && status === 'draft' && !server?.publishedNodeId;
-  const locked = phase === 'busy' || busy || aiBusy || hydrateBusy || editLocked || uploadBusy;
+  const locked =
+    phase === 'busy' || busy || aiBusy || hydrateBusy || editLocked || uploadBusy || prepareBusy;
   // AI generate/apply may fork a new draft when the current one is published.
-  const aiBusyLocked = phase === 'busy' || busy || aiBusy || hydrateBusy || uploadBusy;
+  const aiBusyLocked =
+    phase === 'busy' || busy || aiBusy || hydrateBusy || uploadBusy || prepareBusy;
   const draftImmutable = isCurrentDraftImmutable();
   const publishedHref = result
     ? yansiV2PublicHref(result.slug, result.publicationVersion, 'conversation')
@@ -1174,7 +1645,9 @@ export default function BusinessYansiConversationCreate({
       <div className="biz-studio-hero">
         <h2 className="biz-section-title">Yansı Oluştur</h2>
         <p className="biz-section-lead">
-          Bilgilerini ve görsellerini seç. Yapay zekâ Yansı&apos;nı hazırlasın. Sen incele ve yayınla.
+          {finalUx
+            ? 'İçeriğini ekle, gerisini birlikte oluşturalım. İnceleme ve yayın sende kalır.'
+            : 'Bilgilerini ve görsellerini seç. Yapay zekâ Yansı’nı hazırlasın. Sen incele ve yayınla.'}
         </p>
         {!open ? (
           <div className="biz-actions">
@@ -1208,41 +1681,47 @@ export default function BusinessYansiConversationCreate({
               </button>
             ) : null}
           </div>
-          <nav className="biz-conv-flow-rail" aria-label="Oluşturma adımları" data-testid="biz-conv-flow-rail">
-            {(
-              [
-                [1, finalUx ? 'İçeriğini ekle' : 'İçeriğini Seç'],
-                [2, 'AI ile Oluştur'],
-                [3, 'İncele ve Yayınla'],
-              ] as const
-            ).map(([step, label]) => (
-              <button
-                key={step}
-                type="button"
-                className={`biz-conv-flow-step${flowStep === step ? ' is-active' : ''}${
-                  flowStep > step ? ' is-done' : ''
-                }`}
-                data-testid={`biz-conv-flow-${step}`}
-                data-state={flowStep === step ? 'active' : flowStep > step ? 'done' : 'upcoming'}
-                onClick={() => {
-                  if (phase === 'done') return;
-                  // Published drafts: allow steps 1–2 to fork a new draft via AI/apply.
-                  if (editLocked && step === 3) return;
-                  if (step === 2 && isImageOnly && !readySourceIds.length) {
-                    setError('AI için önce bilgi kaynağı seçin. Yalnızca görsel için 3. adıma geçin.');
-                    return;
-                  }
-                  setFlowStep(step);
-                  if (step < 3) setPhase('compose');
-                  if (step === 3 && isImageOnly) setPublishKind('image');
-                  if (step === 3 && readySourceIds.length) setPublishKind('conversation');
-                }}
-              >
-                <span className="biz-conv-flow-index">{step}</span>
-                {label}
-              </button>
-            ))}
-          </nav>
+          {!(finalUx && flowStep === 1) ? (
+            <nav className="biz-conv-flow-rail" aria-label="Oluşturma adımları" data-testid="biz-conv-flow-rail">
+              {(
+                [
+                  [1, finalUx ? 'İçeriğini ekle' : 'İçeriğini Seç'],
+                  [2, 'AI ile Oluştur'],
+                  [3, 'İncele ve Yayınla'],
+                ] as const
+              ).map(([step, label]) => (
+                <button
+                  key={step}
+                  type="button"
+                  className={`biz-conv-flow-step${flowStep === step ? ' is-active' : ''}${
+                    flowStep > step ? ' is-done' : ''
+                  }`}
+                  data-testid={`biz-conv-flow-${step}`}
+                  data-state={flowStep === step ? 'active' : flowStep > step ? 'done' : 'upcoming'}
+                  onClick={() => {
+                    if (phase === 'done') return;
+                    // Published drafts: allow steps 1–2 to fork a new draft via AI/apply.
+                    if (editLocked && step === 3) return;
+                    if (finalUx && step === 2) {
+                      setError('AI adımı oluştur butonuyla arka planda çalışır.');
+                      return;
+                    }
+                    if (step === 2 && isImageOnly && !readySourceIds.length) {
+                      setError('AI için önce bilgi kaynağı seçin. Yalnızca görsel için 3. adıma geçin.');
+                      return;
+                    }
+                    setFlowStep(step);
+                    if (step < 3) setPhase('compose');
+                    if (step === 3 && isImageOnly) setPublishKind('image');
+                    if (step === 3 && readySourceIds.length) setPublishKind('conversation');
+                  }}
+                >
+                  <span className="biz-conv-flow-index">{step}</span>
+                  {label}
+                </button>
+              ))}
+            </nav>
+          ) : null}
 
           {hydrateBusy ? (
             <p className="biz-notice" role="status" data-testid="biz-conv-hydrate">
@@ -1276,55 +1755,114 @@ export default function BusinessYansiConversationCreate({
 
           {flowStep === 1 ? (
             <div className="biz-conv-step-panel biz-conv-step-select" data-testid="biz-conv-step-select">
-              <div className="biz-conv-create-layout">
-                <div className="biz-conv-create-main">
-                  {finalUx ? (
-                    <section className="biz-conv-pick-card" data-testid="biz-conv-section-simple-sources">
-                      <h3>İçeriğini ekle</h3>
-                      <p className="biz-card-meta">
-                        Metin yazın veya PDF yükleyin. Bilgi Havuzu isteğe bağlıdır; sürüm onayı gerekmez.
-                      </p>
-                      <label className="biz-field">
-                        Oluşturan metni
-                        <textarea
-                          data-testid="biz-conv-creator-text"
-                          rows={5}
-                          maxLength={50000}
-                          value={creatorText}
-                          disabled={locked || prepareBusy}
-                          onChange={(e) => setCreatorText(e.target.value)}
-                          placeholder="Ürün, proje veya marka bilginizi yazın…"
-                        />
-                      </label>
-                      <div className="biz-actions">
+              {finalUx ? (
+                <div className="biz-conv-create-layout biz-conv-create-layout--minimal">
+                  <div className="biz-conv-create-main">
+                    <input
+                      id={composerPhotoInputId}
+                      data-testid="biz-composer-photo-input"
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/jpg"
+                      className="biz-conv-upload-input"
+                      disabled={locked}
+                      onChange={(e) => {
+                        addComposerFiles('image', e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      id={composerVideoInputId}
+                      data-testid="biz-composer-video-input"
+                      type="file"
+                      accept="video/*"
+                      className="biz-conv-upload-input"
+                      disabled={locked}
+                      onChange={(e) => {
+                        addComposerFiles('video', e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <input
+                      id={composerPdfInputId}
+                      data-testid="biz-composer-pdf-input"
+                      type="file"
+                      accept="application/pdf,.pdf"
+                      className="biz-conv-upload-input"
+                      disabled={locked}
+                      onChange={(e) => {
+                        addComposerFiles('pdf', e.target.files);
+                        e.target.value = '';
+                      }}
+                    />
+                    <MinimalYansiComposer
+                      businessId={businessId}
+                      prompt={creatorText}
+                      onPromptChange={setCreatorText}
+                      attachments={composerAttachments}
+                      onAttachmentsChange={setComposerAttachments}
+                      onCreate={() => void runMinimalCreate()}
+                      onPlusAction={handleComposerPlusAction}
+                      busy={aiBusy || prepareBusy || phase === 'busy'}
+                      disabled={editLocked || hydrateBusy}
+                      progress={orchestratorProgress}
+                      observationGate={observationGate}
+                      onRetryObservations={() => {
+                        setObservationGate(null);
+                        void runMinimalCreate();
+                      }}
+                      onContinueWithoutObservations={() => {
+                        const missing = observationGate?.missing.map((m) => m.assetId) || [];
+                        setObservationGate(null);
+                        void runMinimalCreate({ skipObservationAssetIds: missing });
+                      }}
+                      onCancel={() => {
+                        minimalAbortRef.current?.abort();
+                        setOrchestratorProgress(progressForPhase('idle'));
+                        setPhase('compose');
+                        setAiBusy(false);
+                        setPrepareBusy(false);
+                      }}
+                      error={error}
+                      onManualEdit={goToManualEdit}
+                    />
+                    {knowledgePickerOpen ? (
+                      <div
+                        className="biz-composer-knowledge-picker"
+                        data-testid="biz-composer-knowledge-picker"
+                      >
+                        <h4>Bilgi havuzundan seç</h4>
+                        <div className="biz-photo-create-bind-list">
+                          {bindCandidates.map((row) => (
+                            <button
+                              key={row.id}
+                              type="button"
+                              className="biz-btn-ghost"
+                              data-testid={`biz-composer-knowledge-${row.id}`}
+                              disabled={!row.aiReady || locked}
+                              onClick={() => addKnowledgeAttachment(row.id)}
+                            >
+                              {row.title}
+                              <small> · {row.aiStatusLabel}</small>
+                            </button>
+                          ))}
+                          {!bindCandidates.length ? (
+                            <p className="biz-empty">Uygun kayıt yok.</p>
+                          ) : null}
+                        </div>
                         <button
                           type="button"
-                          className="biz-btn-primary"
-                          data-testid="biz-conv-prepare-sources"
-                          disabled={locked || prepareBusy || !creatorText.trim()}
-                          onClick={() => void prepareSimpleSources()}
+                          className="biz-btn-ghost"
+                          onClick={() => setKnowledgePickerOpen(false)}
                         >
-                          {prepareBusy ? 'Hazırlanıyor…' : 'Metni hazırla'}
+                          Kapat
                         </button>
-                        <label className="biz-btn-ghost biz-conv-upload-label" htmlFor={pdfInputId}>
-                          {prepareBusy ? 'Yükleniyor…' : 'PDF yükle'}
-                        </label>
-                        <input
-                          id={pdfInputId}
-                          data-testid="biz-conv-pdf-upload"
-                          type="file"
-                          accept="application/pdf,.pdf"
-                          disabled={locked || prepareBusy}
-                          className="biz-conv-upload-input"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0] || null;
-                            e.target.value = '';
-                            if (file) void prepareSimpleSources({ pdf: file });
-                          }}
-                        />
                       </div>
-                    </section>
-                  ) : null}
+                    ) : null}
+                  </div>
+                </div>
+              ) : (
+              <div className="biz-conv-create-layout">
+                <div className="biz-conv-create-main">
                   <section className="biz-conv-pick-card" data-testid="biz-conv-section-knowledge">
                     <h3>{finalUx ? 'Bilgi Havuzu (isteğe bağlı)' : 'Bilgilerini Seç'}</h3>
                     <p className="biz-card-meta">
@@ -1668,10 +2206,11 @@ export default function BusinessYansiConversationCreate({
                   </div>
                 </aside>
               </div>
+              )}
             </div>
           ) : null}
 
-          {flowStep === 2 ? (
+          {flowStep === 2 && !finalUx ? (
             <div className="biz-conv-step-panel" data-testid="biz-conv-step-ai">
               <h3>AI ile Yansı Oluştur</h3>
               {!readySourceIds.length ? (
@@ -2477,6 +3016,17 @@ export default function BusinessYansiConversationCreate({
         onConfirm={(assetId) => {
           persist({ ...draft, coverAssetId: assetId });
         }}
+        onManageLibrary={onOpenLibrary}
+      />
+      <StudioBrandImagePicker
+        open={libraryPickerOpen}
+        businessId={businessId}
+        assets={assets}
+        selectedAssetId={null}
+        heading="İçerik kütüphanesinden seç"
+        confirmLabel="Eke ekle"
+        onClose={() => setLibraryPickerOpen(false)}
+        onConfirm={(assetId) => addLibraryAttachment(assetId)}
         onManageLibrary={onOpenLibrary}
       />
     </div>

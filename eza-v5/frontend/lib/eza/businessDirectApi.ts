@@ -251,10 +251,29 @@ export async function publishBusinessDirectImage(
   return businessDirectRequest(`/${businessId}/image-publications`, 'POST', body);
 }
 
+/** POST /api/business-direct/{id}/sources/bind-observations — ready observation → private pins. */
+export async function bindBusinessMediaObservations(
+  businessId: string,
+  input: {
+    assetIds: string[];
+    title?: string | null;
+    skipMissing?: boolean;
+    idempotencyKey?: string | null;
+  },
+): Promise<PrepareSourcesResult & { skipped?: unknown[]; aiObservationsAreVerifiedFacts?: boolean }> {
+  return businessDirectRequest(`/${businessId}/sources/bind-observations`, 'POST', fixtureBody({
+    assetIds: input.assetIds || [],
+    title: input.title || undefined,
+    skipMissing: input.skipMissing !== false,
+    idempotencyKey: (input.idempotencyKey ?? '').trim() || undefined,
+  }));
+}
+
 /** Inventory of endpoints the final Business UX must use. */
 export const BUSINESS_FINAL_UX_API_INVENTORY = {
   prepareSources: 'POST /api/business-direct/{businessId}/sources/prepare',
   preparePdfUpload: 'POST /api/business-direct/{businessId}/sources/prepare-upload',
+  bindObservations: 'POST /api/business-direct/{businessId}/sources/bind-observations',
   createSimpleDraft: 'POST /api/business-direct/{businessId}/drafts',
   applyAiProposal: 'POST /api/business-direct/{businessId}/ai/proposals/apply',
   directPublishConversation: 'POST /api/business-direct/{businessId}/drafts/{draftId}/publish',
@@ -263,6 +282,7 @@ export const BUSINESS_FINAL_UX_API_INVENTORY = {
   v2ConversationProposal: 'POST /api/business-yansi/{businessId}/v2/conversation-proposals',
   /** Image upload to brand library (existing asset API). */
   brandImageUpload: 'POST /api/business-yansi/{businessId}/assets (multipart)',
+  mediaObservationStatus: 'GET /api/business-yansi/{businessId}/assets/{assetId}/observation',
   forbiddenSilentReview: 'POST .../v2/conversation-drafts/{id}/transition target=review',
   forbiddenSilentApprove: 'POST .../v2/conversation-drafts/{id}/transition target=approved',
   forbiddenLegacyV2Publish: 'POST .../v2/conversation-drafts/{id}/publish',

@@ -1,5 +1,5 @@
 /**
- * 08A.8C.3 — PDF prepare idempotency key lifecycle via rendered uploader.
+ * 08A.8C.3 — PDF prepare idempotency key lifecycle via minimal composer CTA.
  */
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -22,12 +22,15 @@ const apiMocks = vi.hoisted(() => ({
   applyYansiV2ConversationProposal: vi.fn(),
   uploadBrandImage: vi.fn(),
   fetchBrandAssetPreview: vi.fn().mockResolvedValue('blob:conv-preview'),
+  fetchBrandMediaObservation: vi.fn(),
+  setBrandAssetLinks: vi.fn(),
   createBusinessSimpleDraft: vi.fn(),
   applyBusinessDirectAiProposal: vi.fn(),
   publishBusinessDirectConversation: vi.fn(),
   publishBusinessDirectImage: vi.fn(),
   prepareBusinessSources: vi.fn(),
   prepareBusinessSourcesPdfUpload: vi.fn(),
+  bindBusinessMediaObservations: vi.fn(),
   isBusinessApiError: (error: unknown) =>
     !!error && typeof error === 'object' && (error as { name?: string }).name === 'BusinessApiError',
 }));
@@ -49,6 +52,8 @@ vi.mock('@/lib/eza/businessYansi', async () => {
     applyYansiV2ConversationProposal: apiMocks.applyYansiV2ConversationProposal,
     uploadBrandImage: apiMocks.uploadBrandImage,
     fetchBrandAssetPreview: apiMocks.fetchBrandAssetPreview,
+    fetchBrandMediaObservation: apiMocks.fetchBrandMediaObservation,
+    setBrandAssetLinks: apiMocks.setBrandAssetLinks,
     isBusinessApiError: apiMocks.isBusinessApiError,
   };
 });
@@ -65,6 +70,7 @@ vi.mock('@/lib/eza/businessDirectApi', async () => {
     publishBusinessDirectImage: apiMocks.publishBusinessDirectImage,
     prepareBusinessSources: apiMocks.prepareBusinessSources,
     prepareBusinessSourcesPdfUpload: apiMocks.prepareBusinessSourcesPdfUpload,
+    bindBusinessMediaObservations: apiMocks.bindBusinessMediaObservations,
   };
 });
 
@@ -89,13 +95,14 @@ function image(): BrandAsset {
 function knowledge(): Knowledge {
   return {
     id: KV,
-    business_id: BIZ,
+    item_id: 'item-1',
     title: 'Fırın',
     category: 'ürün',
     content: 'Ekmek tarifi',
     source: 'manual',
     public_allowed: true,
     status: 'published',
+    version: 1,
     revision: 2,
   };
 }
@@ -121,15 +128,63 @@ function renderUploader() {
   );
 }
 
-async function uploadPdf(file: File) {
-  const input = await screen.findByTestId('biz-conv-pdf-upload');
-  fireEvent.change(input, { target: { files: [file] } });
+async function attachPdfAndCreate(file: File) {
+  fireEvent.change(screen.getByTestId('biz-composer-prompt'), {
+    target: { value: 'PDF ile bir Yansı anlat' },
+  });
+  fireEvent.change(await screen.findByTestId('biz-composer-pdf-input'), {
+    target: { files: [file] },
+  });
+  fireEvent.click(screen.getByTestId('biz-composer-create'));
 }
 
 describe('08A.8C.3 PDF prepare retry identity (rendered uploader)', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
     apiMocks.prepareBusinessSourcesPdfUpload.mockReset();
+    apiMocks.requestYansiV2ConversationProposal.mockResolvedValue({
+      generationId: 'gggggggg-gggg-gggg-gggg-gggggggggggg',
+      status: 'completed',
+      proposal: {
+        result: {
+          title: 'Sohbet',
+          summary: '',
+          curiosityQuestion: 'Merak?',
+          turns: [{ stepIndex: 1, question: 'Merak?', answer: 'Cevap', mediaSuggestions: [] }],
+          coverSuggestion: null,
+        },
+        warnings: [],
+      },
+    });
+    apiMocks.applyBusinessDirectAiProposal.mockResolvedValue({
+      draft: {
+        id: 'dddddddd-dddd-dddd-dddd-dddddddddddd',
+        businessId: BIZ,
+        title: 'Sohbet',
+        summary: '',
+        turns: [{ stepIndex: 1, question: 'Merak?', answer: 'Cevap' }],
+        turnCount: 1,
+        curiosityQuestion: 'Merak?',
+        knowledgeSourcePins: [],
+        knowledgeNotes: [],
+        coverAssetId: null,
+        coverAssetRevision: null,
+        contentDigest: 'a'.repeat(64),
+        status: 'draft',
+        revision: 1,
+        approvedBy: null,
+        approvedAt: null,
+        approvedRevision: null,
+        approvedContentDigest: null,
+        approvalNote: null,
+        publishedNodeId: null,
+        publishedVersion: null,
+        createdBy: 'owner',
+      },
+      creationPath: 'business_simple_ai_apply',
+      published: false,
+    });
   });
 
   it('preserves the operation key after a lost/failed response and reuses it on retry', async () => {
@@ -142,14 +197,14 @@ describe('08A.8C.3 PDF prepare retry identity (rendered uploader)', () => {
 
     renderUploader();
     const file = pdfFile();
-    await uploadPdf(file);
+    await attachPdfAndCreate(file);
 
     await waitFor(() => expect(apiMocks.prepareBusinessSourcesPdfUpload).toHaveBeenCalledTimes(1));
     const key1 = apiMocks.prepareBusinessSourcesPdfUpload.mock.calls[0][1].idempotencyKey;
     expect(typeof key1).toBe('string');
     expect(key1.length).toBeGreaterThan(8);
 
-    await uploadPdf(file);
+    fireEvent.click(screen.getByTestId('biz-composer-create'));
     await waitFor(() => expect(apiMocks.prepareBusinessSourcesPdfUpload).toHaveBeenCalledTimes(2));
     const key2 = apiMocks.prepareBusinessSourcesPdfUpload.mock.calls[1][1].idempotencyKey;
     expect(key2).toBe(key1);
@@ -163,11 +218,18 @@ describe('08A.8C.3 PDF prepare retry identity (rendered uploader)', () => {
 
     renderUploader();
     const file = pdfFile('same.pdf');
-    await uploadPdf(file);
+    await attachPdfAndCreate(file);
     await waitFor(() => expect(apiMocks.prepareBusinessSourcesPdfUpload).toHaveBeenCalledTimes(1));
     const key1 = apiMocks.prepareBusinessSourcesPdfUpload.mock.calls[0][1].idempotencyKey;
 
-    await uploadPdf(file);
+    await waitFor(() => expect(apiMocks.applyBusinessDirectAiProposal).toHaveBeenCalled());
+    // Fresh session after landing on review — return and re-create with same file bytes.
+    fireEvent.click(screen.getByTestId('biz-conv-flow-1'));
+    await screen.findByTestId('biz-minimal-composer');
+    // Clear prior attachments by removing chip if present, then re-attach.
+    const remove = screen.queryByTestId(/biz-composer-chip-remove-/);
+    if (remove) fireEvent.click(remove);
+    await attachPdfAndCreate(file);
     await waitFor(() => expect(apiMocks.prepareBusinessSourcesPdfUpload).toHaveBeenCalledTimes(2));
     const key2 = apiMocks.prepareBusinessSourcesPdfUpload.mock.calls[1][1].idempotencyKey;
     expect(key2).not.toBe(key1);
