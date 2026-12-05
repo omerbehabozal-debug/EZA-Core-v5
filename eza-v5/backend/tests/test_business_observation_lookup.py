@@ -214,6 +214,40 @@ async def test_identical_sha_derivative_may_reuse_source_observation(sample, ass
     assert found.content_sha256 == digest
 
 
+async def test_identical_sha_library_sibling_reuses_ready_observation(sample, asset_dir):
+    """Composer re-uploads of the same file create a new asset_id; observation is per digest."""
+    first = await _image(sample, "Ilk", b"composer-dup")
+    digest = _digest(first)
+    sample.db.add(_ready(sample, first, summary="Ayni bayt ozeti"))
+    await sample.db.commit()
+    sibling = BusinessBrandAsset(
+        id=uuid.uuid4(),
+        business_id=sample.business.id,
+        asset_type="image",
+        title="Tekrar",
+        caption="",
+        locator_kind="storage",
+        locator=first.locator,
+        public_allowed=False,
+        status="published",
+        created_by=sample.editor.id,
+        source_asset_id=None,
+    )
+    sample.db.add(sibling)
+    await sample.db.commit()
+    found = await lookup.ready_observation_for_asset(sample.db, sample.business.id, sibling)
+    assert found is not None
+    assert found.asset_id == first.id
+    assert found.content_sha256 == digest
+    assert found.summary == "Ayni bayt ozeti"
+    assert lookup.observation_integrity_ok(
+        found, sibling, sample.business.id, digest=digest, require_asset_match=False
+    )
+    assert not lookup.observation_integrity_ok(
+        found, sibling, sample.business.id, digest=digest, require_asset_match=True
+    )
+
+
 async def test_lookup_does_not_call_provider_or_change_ranking(sample, asset_dir, monkeypatch):
     asset = await _image(sample, "Zeytinyagi hasadi", b"provider")
     sample.db.add(_ready(sample, asset))

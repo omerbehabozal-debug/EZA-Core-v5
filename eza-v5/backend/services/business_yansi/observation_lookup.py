@@ -103,6 +103,7 @@ def observation_integrity_ok(
     *,
     profile: str | None = None,
     digest: str | None = None,
+    require_asset_match: bool = True,
 ) -> bool:
     """True when a ready observation still describes this brand's current file."""
     if observation is None or asset is None:
@@ -112,7 +113,7 @@ def observation_integrity_ok(
         return False
     if getattr(asset, "business_id", None) != owner:
         return False
-    if getattr(observation, "asset_id", None) != getattr(asset, "id", None):
+    if require_asset_match and getattr(observation, "asset_id", None) != getattr(asset, "id", None):
         return False
     if getattr(observation, "status", None) != "ready":
         return False
@@ -152,39 +153,25 @@ async def _asset_snapshot(db, business_id, asset_id) -> AssetSnapshot | None:
     )
 
 
-async def _observation_snapshot(db, business_id, asset_id, profile: str, digest: str) -> ObservationSnapshot | None:
-    """Read the ready observation and its frames as an immutable snapshot."""
-    owner = uid(business_id)
-    row = (
-        await db.execute(
-            select(
-                Observation.id,
-                Observation.business_id,
-                Observation.asset_id,
-                Observation.content_sha256,
-                Observation.analyzer_profile,
-                Observation.status,
-                Observation.summary,
-                Observation.tags,
-                Observation.visible_text,
-            ).where(
-                Observation.business_id == owner,
-                Observation.asset_id == asset_id,
-                Observation.status == "ready",
-                Observation.analyzer_profile == profile,
-                Observation.content_sha256 == digest,
-            )
-        )
-    ).mappings().first()
-    if row is None:
-        return None
+async def _frames_for(db, owner, observation_id) -> tuple[FrameSnapshot, ...]:
     frames = (
         await db.execute(
             select(Frame.timestamp_ms, Frame.note, Frame.tags)
-            .where(Frame.observation_id == row["id"], Frame.business_id == owner)
+            .where(Frame.observation_id == observation_id, Frame.business_id == owner)
             .order_by(Frame.timestamp_ms, Frame.id)
         )
     ).mappings().all()
+    return tuple(
+        FrameSnapshot(
+            timestamp_ms=item["timestamp_ms"],
+            note=item["note"],
+            tags=_freeze_tags(item["tags"]),
+        )
+        for item in frames
+    )
+
+
+def _snapshot_from_row(row, frames: tuple[FrameSnapshot, ...]) -> ObservationSnapshot:
     return ObservationSnapshot(
         id=row["id"],
         business_id=row["business_id"],
@@ -195,15 +182,65 @@ async def _observation_snapshot(db, business_id, asset_id, profile: str, digest:
         summary=row["summary"],
         tags=_freeze_tags(row["tags"]),
         visible_text=row["visible_text"],
-        frames=tuple(
-            FrameSnapshot(
-                timestamp_ms=item["timestamp_ms"],
-                note=item["note"],
-                tags=_freeze_tags(item["tags"]),
-            )
-            for item in frames
-        ),
+        frames=frames,
     )
+
+
+_OBS_COLS = (
+    Observation.id,
+    Observation.business_id,
+    Observation.asset_id,
+    Observation.content_sha256,
+    Observation.analyzer_profile,
+    Observation.status,
+    Observation.summary,
+    Observation.tags,
+    Observation.visible_text,
+)
+
+
+async def _observation_snapshot(db, business_id, asset_id, profile: str, digest: str) -> ObservationSnapshot | None:
+    """Read the ready observation and its frames as an immutable snapshot."""
+    owner = uid(business_id)
+    row = (
+        await db.execute(
+            select(*_OBS_COLS).where(
+                Observation.business_id == owner,
+                Observation.asset_id == asset_id,
+                Observation.status == "ready",
+                Observation.analyzer_profile == profile,
+                Observation.content_sha256 == digest,
+            )
+        )
+    ).mappings().first()
+    if row is None:
+        return None
+    return _snapshot_from_row(row, await _frames_for(db, owner, row["id"]))
+
+
+async def _observation_snapshot_by_digest(
+    db, business_id, profile: str, digest: str
+) -> ObservationSnapshot | None:
+    """Ready observation for this brand+profile+bytes, regardless of owning asset_id.
+
+    Uploads of identical library bytes share one observation row (unique on
+    business_id, analyzer_profile, content_sha256). Composer/library siblings
+    must still bind and surface that description.
+    """
+    owner = uid(business_id)
+    row = (
+        await db.execute(
+            select(*_OBS_COLS).where(
+                Observation.business_id == owner,
+                Observation.status == "ready",
+                Observation.analyzer_profile == profile,
+                Observation.content_sha256 == digest,
+            )
+        )
+    ).mappings().first()
+    if row is None:
+        return None
+    return _snapshot_from_row(row, await _frames_for(db, owner, row["id"]))
 
 
 async def ready_observation_for_asset(db, business_id, asset, *, profile: str | None = None) -> ObservationSnapshot | None:
@@ -213,6 +250,11 @@ async def ready_observation_for_asset(db, business_id, asset, *, profile: str | 
     Committed asset and observation state are read through column projections so
     pending identity-map edits stay intact. The current locator digest is
     computed first; the observation query matches that digest exactly.
+
+    Resolution order:
+    1. Ready row owned by this asset_id + digest
+    2. Cover derivative → ready row on its original source (same digest)
+    3. Same-bytes sibling → ready row for this brand+profile+digest (any asset_id)
 
     Queries run under ``no_autoflush`` and never commit, flush, claim, enqueue,
     or call a vision provider.
@@ -236,29 +278,43 @@ async def ready_observation_for_asset(db, business_id, asset, *, profile: str | 
             return direct
 
         source_id = fresh.source_asset_id
-        if source_id is None or source_id == fresh.id:
-            return None
+        if source_id is not None and source_id != fresh.id:
+            source = await _asset_snapshot(db, owner, source_id)
+            if (
+                source is not None
+                and source.business_id == owner
+                and source.source_asset_id is None
+                and source.id != fresh.id
+            ):
+                source_digest = _validated_storage_digest(owner, source)
+                if source_digest is not None and source_digest == digest:
+                    inherited = await _observation_snapshot(db, owner, source.id, chosen, digest)
+                    if observation_integrity_ok(
+                        inherited, source, owner, profile=chosen, digest=digest
+                    ):
+                        return inherited
 
-        source = await _asset_snapshot(db, owner, source_id)
-        if source is None or source.business_id != owner:
+        # Same-bytes library siblings share one row keyed by digest. Only reuse
+        # when that row sits on an original (non-derivative) asset — never a
+        # cover/cycle node — so source-inheritance reject rules stay intact.
+        sibling = await _observation_snapshot_by_digest(db, owner, chosen, digest)
+        if sibling is None:
             return None
-        # Cover derivatives always point at an original upload. A source that is
-        # itself a derivative (or participates in A→B→C→A style cycles) is not a
-        # valid inheritance target under the Business media contract.
-        if source.source_asset_id is not None:
+        owner_asset = await _asset_snapshot(db, owner, sibling.asset_id)
+        if (
+            owner_asset is None
+            or owner_asset.business_id != owner
+            or owner_asset.source_asset_id is not None
+        ):
             return None
-        if source.id == fresh.id:
+        owner_digest = _validated_storage_digest(owner, owner_asset)
+        if owner_digest is None or owner_digest != digest:
             return None
-        source_digest = _validated_storage_digest(owner, source)
-        if source_digest is None or source_digest != digest:
-            return None
-
-        inherited = await _observation_snapshot(db, owner, source.id, chosen, digest)
-        if inherited is None:
-            return None
-        if not observation_integrity_ok(inherited, source, owner, profile=chosen, digest=digest):
-            return None
-        return inherited
+        if observation_integrity_ok(
+            sibling, fresh, owner, profile=chosen, digest=digest, require_asset_match=False
+        ):
+            return sibling
+        return None
 
 
 # Read-only exports for Phase 7G-4c.1 cover ranking adapter.

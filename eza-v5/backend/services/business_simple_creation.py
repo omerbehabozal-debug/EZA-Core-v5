@@ -657,10 +657,12 @@ async def media_observation_status(
     profile = observe.active_profile()
     row = None
     if digest:
+        # One durable job per brand+profile+bytes (upload enqueue dedupes that way).
+        # A later library/composer upload of the same file gets a new asset_id but
+        # reuses that row — status must not require observation.asset_id == this asset.
         row = await db.scalar(
             sa_select(Observation).where(
                 Observation.business_id == uid(business_id),
-                Observation.asset_id == uid(asset_id),
                 Observation.analyzer_profile == profile,
                 Observation.content_sha256 == digest,
             )
