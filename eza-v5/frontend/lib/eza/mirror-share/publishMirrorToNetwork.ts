@@ -149,6 +149,50 @@ export function resolvePublishCuriosityBundle(card: DailyMirrorCardModel): {
   bundle: MirrorCuriosityBundle;
   semanticSource: MirrorSemanticSource;
 } {
+  const payload = card.mirrorV3Payload;
+  const existing = payload?.curiosityBundle;
+  const sealedLineage = isPublishableJourneyGenerationLineage(
+    card.mirrorJourneyGenerationLineage
+  )
+    ? card.mirrorJourneyGenerationLineage
+    : null;
+
+  // Exact Journey READY publish: keep the sealed public landing. Rebuilding from a
+  // live interpretation can change title/summary and fail publicLandingHash checks
+  // while Ayna still shows the sealed READY scene.
+  if (
+    sealedLineage?.publicLandingHash &&
+    existing?.publicLanding?.contractVersion === MIRROR_PUBLIC_LANDING_CONTRACT_VERSION &&
+    existing.publicLanding.publicTitle?.trim() &&
+    existing.publicLanding.publicSummary?.trim() &&
+    (existing.semanticSource === 'd2_interpretation' ||
+      existing.semanticSource === 'heuristic_fallback' ||
+      existing.publicLanding.semanticSource === 'd2_interpretation' ||
+      existing.publicLanding.semanticSource === 'heuristic_fallback')
+  ) {
+    assertPublicLandingPublishable(existing.publicLanding);
+    const semanticSource: MirrorSemanticSource =
+      existing.semanticSource === 'heuristic_fallback' ||
+      existing.publicLanding.semanticSource === 'heuristic_fallback'
+        ? 'heuristic_fallback'
+        : 'd2_interpretation';
+    return {
+      bundle: {
+        ...existing,
+        semanticSource,
+        publicLanding: {
+          ...existing.publicLanding,
+          publicLandingHash:
+            existing.publicLanding.publicLandingHash || sealedLineage.publicLandingHash,
+          interpretationHash:
+            existing.publicLanding.interpretationHash ||
+            sealedLineage.interpretationHash,
+        },
+      },
+      semanticSource,
+    };
+  }
+
   if (isMirrorInterpretationV1(card.mirrorFinalInterpretation)) {
     const semanticSource =
       card.mirrorSemanticSource === 'heuristic_fallback'
@@ -162,12 +206,10 @@ export function resolvePublishCuriosityBundle(card: DailyMirrorCardModel): {
     return { bundle: built.bundle, semanticSource };
   }
 
-  const payload = card.mirrorV3Payload;
   if (!payload) {
     throw new Error('mirror_v3_payload_required');
   }
 
-  const existing = payload.curiosityBundle;
   if (
     (existing?.semanticSource === 'd2_interpretation' ||
       existing?.semanticSource === 'heuristic_fallback') &&

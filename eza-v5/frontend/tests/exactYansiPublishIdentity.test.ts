@@ -185,6 +185,79 @@ describe('exactYansiPublishIdentity', () => {
     expect(captureExactYansiPublishIdentity(incomplete)).toBeNull();
   });
 
+  it('exact publish card keeps sealed landing even when live interpretation would rebuild', async () => {
+    const { resolvePublishCuriosityBundle } = await import(
+      '@/lib/eza/mirror-share/publishMirrorToNetwork'
+    );
+    const a = readyArtifact('journey-a', {
+      publicTitle: 'Akçaabatın Tarım ve Mimari',
+      publicSummary:
+        'Akaçaabat mimarisinide baz alalım, narenciyenin mimariye etkisini analiz et',
+    });
+    const liveCard: DailyMirrorCardModel = {
+      ...cardFromArtifact(a),
+      headline: 'Akçaabatın Tarımsal Mirası',
+      mirrorFinalInterpretation: {
+        contractVersion: 'mirror-interpretation-v1',
+        title: 'Akçaabatın Tarımsal Mirası',
+        topicCategory: 'food_culture',
+        atmosphereHint: 'editorial',
+        visualNarrative: 'Orchard harvest scene with citrus baskets',
+        storyTension: 'heritage vs today',
+        mirrorMoment: 'what would you plant',
+        confidence: 0.9,
+      } as DailyMirrorCardModel['mirrorFinalInterpretation'],
+      mirrorV3Payload: {
+        mirrorTitle: 'Akçaabatın Tarımsal Mirası',
+        curiosityBundle: {
+          cardTitle: 'Akçaabatın Tarımsal Mirası',
+          coreCuriosity: 'divergent',
+          curiosityContext: { text: 'divergent live summary' },
+          hooks: [],
+          seedQuestions: [],
+          discoverySignals: [],
+          collectionTags: [],
+          semanticSource: 'd2_interpretation',
+          seed: {
+            primaryTopic: 'Akçaabatın Tarımsal Mirası',
+            topicCategory: 'food_culture',
+            mood: 'discovery',
+            subtopics: [],
+            curiosityHooks: [],
+            seedQuestions: [],
+            locale: 'tr',
+          },
+          publicLanding: {
+            publicTitle: 'Akçaabatın Tarımsal Mirası',
+            publicSummary: 'divergent live summary that must not publish',
+            continuationContext: 'divergent continuation',
+            topicCategory: 'food_culture',
+            semanticSource: 'd2_interpretation',
+            interpretationHash: 'deadbeef',
+            contractVersion: 'mirror-public-landing-v1',
+          },
+        },
+      } as DailyMirrorCardModel['mirrorV3Payload'],
+    };
+
+    const card = buildPublishCardFromArtifact({ artifact: a, liveCard });
+    expect(card?.mirrorFinalInterpretation).toBeUndefined();
+    expect(card?.mirrorV3Payload?.curiosityBundle?.publicLanding?.publicTitle).toBe(
+      'Akçaabatın Tarım ve Mimari'
+    );
+    const resolved = resolvePublishCuriosityBundle(card!);
+    expect(resolved.bundle.publicLanding?.publicTitle).toBe('Akçaabatın Tarım ve Mimari');
+    expect(resolved.bundle.publicLanding?.publicLandingHash).toBe(
+      a.sealedLineage?.publicLandingHash
+    );
+    expect(
+      exactIdentityMatchesCardLineage(
+        captureExactYansiPublishIdentity(a)!,
+        card?.mirrorJourneyGenerationLineage
+      )
+    ).toBe(true);
+  });
+
   it('A READY + B READY newer — post-success mark resolves A only when exact is A', () => {
     const a = readyArtifact('journey-a', {
       selectedCount: 6,

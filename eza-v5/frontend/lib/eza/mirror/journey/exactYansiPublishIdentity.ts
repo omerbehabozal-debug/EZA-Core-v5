@@ -78,10 +78,18 @@ export function exactIdentityMatchesCardLineage(
   cardLineage: unknown
 ): boolean {
   if (!isPublishableJourneyGenerationLineage(cardLineage)) return false;
-  return (
-    normalizeId(cardLineage.journeyId) === exact.journeyId &&
-    cardLineage.journeyVersion === exact.journeyVersion
-  );
+  if (
+    normalizeId(cardLineage.journeyId) !== exact.journeyId ||
+    cardLineage.journeyVersion !== exact.journeyVersion
+  ) {
+    return false;
+  }
+  const cardGeneration = cardLineage.generationId?.trim();
+  const exactGeneration = exact.generationId?.trim();
+  if (cardGeneration && exactGeneration && cardGeneration !== exactGeneration) {
+    return false;
+  }
+  return true;
 }
 
 /**
