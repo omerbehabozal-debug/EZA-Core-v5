@@ -428,6 +428,7 @@ async def _confirm_v2_asset(db, business_id, actor_id, draft_id, proposal_id, *,
             caption="AI kapak önerisi (onaylandı)",
             locator_kind="storage",
             locator=locator,
+            public_allowed=True,
         )
         asset = Asset(business_id=business_key, created_by=actor_key, revision=1)
         _apply_fields(asset, fields, actor_key, True)  # public_allowed required for Keşfet

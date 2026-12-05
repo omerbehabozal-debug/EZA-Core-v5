@@ -206,6 +206,7 @@ async def attach_published_cover(db, source, user_id, final: str, data_len: int,
         caption=source.caption,
         locator_kind="storage",
         locator=final,
+        public_allowed=bool(source.public_allowed),
     )
     _apply_fields(row, fields, user_id, bool(source.public_allowed))
     row.verified_duration = info.duration

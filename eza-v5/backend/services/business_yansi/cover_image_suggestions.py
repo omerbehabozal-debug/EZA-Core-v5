@@ -770,6 +770,7 @@ async def confirm_image_suggestion(db, business_id, actor_id, draft_id, proposal
             caption="AI kapak önerisi (onaylandı)",
             locator_kind="storage",
             locator=locator,
+            public_allowed=True,
         )
         asset = Asset(business_id=business_key, created_by=actor_key, revision=1)
         # Cover eligibility requires published + public_allowed + active knowledge link.

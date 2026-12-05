@@ -30,6 +30,45 @@ _VIDEO_STORAGE = re.compile(
 )
 _BLOCKED_HOSTS = frozenset({"localhost", "metadata.google.internal"})
 
+# Camera / messenger filenames embed YYYY-MM-DD and HH.MM.SS digit clusters that
+# trip the shared phone detector (digits>=10 + PHONE_REDACT_RE). Scrub only these
+# technical patterns before public metadata gates — real phone / email / secrets stay.
+_TECHNICAL_FILENAME_METADATA_RE = re.compile(
+    r"(?:"
+    r"WhatsApp(?:\s+Image|\s+Video)?\s+\d{4}-\d{2}-\d{2}\s+at\s+\d{1,2}[.:]\d{2}(?:[.:]\d{2})?"
+    r"|IMG[_-]?\d{8}[_-]?\d{0,6}"
+    r"|IMG-\d{8}-WA\d+"
+    r"|Screenshot(?:\s+\d{4}-\d{2}-\d{2}(?:[ _T]\d{2}[.:_]?\d{2}[.:_]?\d{2})?)?"
+    r"|photo[_-]\d{4}-\d{2}-\d{2}[_-]\d{2}-\d{2}-\d{2}"
+    r"|\b\d{4}-\d{2}-\d{2}(?:[ _T]| at )?\d{1,2}[.:]\d{2}(?:[.:]\d{2})?\b"
+    r"|\b\d{4}-\d{2}-\d{2}\b"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def scrub_technical_filename_metadata(value: str) -> str:
+    """Remove date/time filename noise for PII gating; does not mutate stored titles."""
+    if not isinstance(value, str) or not value:
+        return value or ""
+    return _TECHNICAL_FILENAME_METADATA_RE.sub(" ", value)
+
+
+def gate_public_asset_metadata(*values, public_allowed: bool) -> None:
+    """Apply public_content only for public assets; scrub technical filename false-positives.
+
+    Mirrors create_knowledge: private source uploads (public_allowed=false) skip the
+    public publication gate. Public metadata still runs public_content after scrubbing
+    camera/WhatsApp date-time stems so real PII/email/secrets keep failing closed.
+    """
+    if not public_allowed:
+        return
+    scrubbed = [
+        scrub_technical_filename_metadata(v) if isinstance(v, str) else (v or "")
+        for v in values
+    ]
+    public_content(*scrubbed)
+
 
 def _uuid(value):
     try:
@@ -128,8 +167,24 @@ def _coordinate(value, low, high):
     return number.quantize(Decimal("0.000001"))
 
 
-def normalize_asset(*, business_id, asset_type, title, locator=None, locator_kind=None, latitude=None, longitude=None, caption=None):
-    """Return stored fields. Rejects invented or unsafe locators and coordinates."""
+def normalize_asset(
+    *,
+    business_id,
+    asset_type,
+    title,
+    locator=None,
+    locator_kind=None,
+    latitude=None,
+    longitude=None,
+    caption=None,
+    public_allowed: bool = False,
+):
+    """Return stored fields. Rejects invented or unsafe locators and coordinates.
+
+    ``public_allowed`` gates publication metadata checks the same way
+    ``create_knowledge`` does: private source rows skip ``public_content``.
+    Stored title/caption are unchanged; only the gate sees scrubbed filename noise.
+    """
     if asset_type not in ASSET_TYPES:
         fail("asset_type_rejected", 422)
     if not isinstance(title, str) or len(title.strip()) > 160:
@@ -137,7 +192,7 @@ def normalize_asset(*, business_id, asset_type, title, locator=None, locator_kin
     # Library assets (image/video/place/link) may omit a title; provided titles stay validated.
     if caption is not None and (not isinstance(caption, str) or len(caption) > 500):
         fail("asset_caption_rejected", 422)
-    public_content(title, caption or "")
+    gate_public_asset_metadata(title, caption or "", public_allowed=bool(public_allowed))
     business = str(_uuid(business_id))
     if asset_type == "place":
         if locator is not None or locator_kind is not None:

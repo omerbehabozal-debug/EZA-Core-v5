@@ -620,6 +620,7 @@ async def create_asset(db, business_id, user_id, data, *, image_bytes=None):
     await access(db, business_id, user_id, "editor")
     asset_type = data["asset_type"]
     pending_image = None
+    public_allowed = bool(data.get("public_allowed", False))
     if asset_type == "image":
         # Normalize before hashing so durable keys match served bytes.
         pending_image = prepare_brand_library_image(image_bytes or b"")
@@ -631,6 +632,7 @@ async def create_asset(db, business_id, user_id, data, *, image_bytes=None):
             caption=data.get("caption") or None,
             locator_kind="storage",
             locator=locator,
+            public_allowed=public_allowed,
         )
     elif asset_type == "video":
         fields = normalize_asset(
@@ -640,6 +642,7 @@ async def create_asset(db, business_id, user_id, data, *, image_bytes=None):
             caption=data.get("caption") or None,
             locator_kind="https",
             locator=data.get("locator"),
+            public_allowed=public_allowed,
         )
     else:
         fields = normalize_asset(
@@ -651,6 +654,7 @@ async def create_asset(db, business_id, user_id, data, *, image_bytes=None):
             locator_kind=data.get("locator_kind"),
             latitude=data.get("latitude"),
             longitude=data.get("longitude"),
+            public_allowed=public_allowed,
         )
     from backend.services.business_yansi.studio_media import business_media_lock
     from backend.services.business_yansi.video_authority import require_locked_actor
@@ -662,7 +666,7 @@ async def create_asset(db, business_id, user_id, data, *, image_bytes=None):
         if pending_image is not None:
             store_image(business_id, pending_image)
         row = Asset(business_id=uid(business_id), created_by=uid(user_id), revision=1)
-        _apply_fields(row, fields, user_id, data.get("public_allowed", False))
+        _apply_fields(row, fields, user_id, public_allowed)
         db.add(row)
         await db.flush()
         from sqlalchemy.exc import OperationalError, ProgrammingError
@@ -709,6 +713,7 @@ async def update_asset(db, business_id, user_id, asset_id, data, *, image_bytes=
                 fail("external_https_video_publish_disabled", 422)
             locator = data["locator"]
             kind = "https"
+        public_allowed = bool(data.get("public_allowed", False))
         fields = normalize_asset(
             business_id=business_id,
             asset_type=snap.asset_type,
@@ -718,6 +723,7 @@ async def update_asset(db, business_id, user_id, asset_id, data, *, image_bytes=
             locator_kind=kind,
             latitude=data.get("latitude", snap.latitude),
             longitude=data.get("longitude", snap.longitude),
+            public_allowed=public_allowed,
         )
         measurements_stale = snap.asset_type == "video" and (
             (fields.get("locator") or None) != (snap.locator or None)
@@ -728,7 +734,7 @@ async def update_asset(db, business_id, user_id, asset_id, data, *, image_bytes=
                 fail("sealed_media_immutable", 409)
             if pending_image is not None:
                 store_image(business_id, pending_image)
-        _apply_fields(row, fields, user_id, data.get("public_allowed", False))
+        _apply_fields(row, fields, user_id, public_allowed)
         if measurements_stale:
             row.verified_duration = None
             row.verified_timescale = None

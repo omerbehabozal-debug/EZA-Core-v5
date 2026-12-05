@@ -298,6 +298,7 @@ async def _insert_asset(db, business_id, user_id, *, key: str, title: str, capti
             caption=caption or None,
             locator_kind="storage",
             locator=key,
+            public_allowed=bool(public_allowed),
         )
         row = Asset(business_id=uid(business_id), created_by=uid(user_id), revision=1)
         _apply_fields(row, fields, user_id, public_allowed)
