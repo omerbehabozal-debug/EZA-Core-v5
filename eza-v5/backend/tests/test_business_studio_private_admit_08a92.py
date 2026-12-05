@@ -77,6 +77,48 @@ async def test_private_observation_source_admitted_for_snapshot(env):
 
 
 @pytest.mark.asyncio
+async def test_private_observation_with_asset_uuid_not_blocked_by_public_content_gate(env):
+    """08A.9.4 — observation bodies embed asset UUIDs; public PII gate must not block admission."""
+    s = env
+    asset_id = uuid.uuid4()
+    s.knowledge.public_allowed = False
+    s.knowledge.category = "business_media_observation"
+    s.knowledge.content = (
+        "MAKİNE GÖZLEMİ — DOĞRULANMIŞ MARKA BİLGİSİ DEĞİLDİR.\n"
+        f"Kaynak varlık: Doğa ve Denge ({str(asset_id).lower()})\n"
+        "Varlık türü: image\n"
+        "Özet: sunset mountains\n"
+        "Görünen metin: —\n"
+        "Etiketler: nature, sunset"
+    )
+    s.knowledge.source = f"business_simple:media_observation:{str(asset_id).lower()}"
+    await s.db.commit()
+
+    snapshot, fingerprint = await studio.snapshot_sources(
+        s.db, s.business.id, [s.knowledge.id]
+    )
+    assert fingerprint
+    assert str(asset_id).lower() in snapshot["sources"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_public_knowledge_still_runs_public_content_gate(env):
+    """Corporate / publicAllowed knowledge keeps public_content_review_required."""
+    s = env
+    s.knowledge.public_allowed = True
+    s.knowledge.category = "general"
+    s.knowledge.content = (
+        "Public brand copy with secret token "
+        "a3450376-9164-4d80-8b66-e6fddeb01794 embedded."
+    )
+    await s.db.commit()
+
+    with pytest.raises(HTTPException) as error:
+        await studio.snapshot_sources(s.db, s.business.id, [s.knowledge.id])
+    assert error.value.detail["code"] == "public_content_review_required"
+
+
+@pytest.mark.asyncio
 async def test_arbitrary_private_knowledge_still_unavailable(env):
     s = env
     s.knowledge.public_allowed = False

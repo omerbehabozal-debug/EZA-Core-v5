@@ -82,7 +82,14 @@ async def snapshot_sources(db, business_id, ids):
         business.fail('studio_source_unavailable', 422)
     sources = []
     for row in sorted(rows, key=lambda r: str(r.id)):
-        safe_content(row.title, row.category, row.content, row.source)
+        # Match create_knowledge: publicAllowed=false private Business pins
+        # (simple/observation) intentionally skip public_content. Re-applying
+        # safe_content here false-positives on embedded asset UUIDs as
+        # phone/opaque_secret → public_content_review_required and blocks
+        # Business direct / FINAL_UX proposal admission. Public knowledge and
+        # Corporate public content keep the gate.
+        if bool(row.public_allowed):
+            safe_content(row.title, row.category, row.content, row.source)
         sources.append({'versionId': str(row.id), 'version': row.version, 'title': row.title,
                         'category': row.category, 'content': row.content, 'source': row.source,
                         'approvedBy': str(row.approved_by), 'contentHash': digest(row.content)})
