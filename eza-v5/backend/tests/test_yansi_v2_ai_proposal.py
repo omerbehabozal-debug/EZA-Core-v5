@@ -330,3 +330,16 @@ async def test_http_proposal_and_apply(ready, monkeypatch):
         assert data["draft"]["status"] == "draft"
         assert len(data["draft"]["turns"]) == 2
         assert await s.db.scalar(select(func.count(BusinessYansiDraft.id))) == 0
+
+
+def test_proposal_prompt_v11_quality_guidance_and_cover_optionality():
+    text = v2ai.prompt(
+        {"p1": {"text": "The kiln is heated with wood each morning.", "versionId": "v1"}},
+        "wood kiln care",
+        {"a1": {"sourceVersionIds": ["v1"], "kind": "image"}},
+    )
+    assert v2ai.PROMPT_VERSION == "yansi-v2-ai-proposal-v1.1"
+    assert "concrete curiosity hook" in text
+    assert "Why choose us?" in text
+    assert "never force" in text
+    assert "wood kiln care" in text

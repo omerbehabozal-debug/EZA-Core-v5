@@ -26,8 +26,8 @@ vi.mock('@/context/AuthContext', () => ({
   }),
 }));
 
-vi.mock('@/lib/auth', () => ({
-  getToken: () => getToken(),
+vi.mock('@/lib/eza/authTokenStore', () => ({
+  getAuthToken: () => getToken(),
 }));
 
 vi.mock('@/lib/apiUrl', () => ({

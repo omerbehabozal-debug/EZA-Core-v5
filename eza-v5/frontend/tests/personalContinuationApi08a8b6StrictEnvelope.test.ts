@@ -5,8 +5,8 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const getToken = vi.fn(() => 'test-token');
 
-vi.mock('@/lib/auth', () => ({
-  getToken: () => getToken(),
+vi.mock('@/lib/eza/authTokenStore', () => ({
+  getAuthToken: () => getToken(),
 }));
 
 vi.mock('@/lib/apiUrl', () => ({

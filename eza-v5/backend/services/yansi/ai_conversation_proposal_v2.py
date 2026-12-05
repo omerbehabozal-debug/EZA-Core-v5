@@ -28,7 +28,7 @@ from backend.services.business_yansi.studio_validation import digest, safe_conte
 from backend.services.yansi import conversation_draft_v2 as drafts
 from backend.models.business_yansi import BusinessKnowledgeVersion
 
-PROMPT_VERSION = "yansi-v2-ai-proposal-v1"
+PROMPT_VERSION = "yansi-v2-ai-proposal-v1.1"
 KIND = "v2_prop"
 
 
@@ -128,8 +128,13 @@ def prompt(passages: dict[str, Any], hint: str, media: dict[str, Any] | None = N
         "Propose a complete Business Yansı draft: title, short summary, curiosityQuestion, and 1 to 8 "
         "ordered Q/A turns. Choose the turn count from content coverage — do not pad to eight. "
         "curiosityQuestion must equal turns[0].question. "
-        "Answers may be natural phrasing faithful to cited passages; do not invent prices, warranties, "
-        "certifications, or contacts absent from the cited evidence. "
+        "Quality bar: open with a concrete curiosity hook drawn from a distinctive detail in the "
+        "catalog (place, craft, material, ritual, constraint) — avoid generic brochure openers "
+        "like 'What is X?' or 'Why choose us?' when the passages support a sharper question. "
+        "Each later turn should advance a different angle (process, care, story, boundary) without "
+        "repeating the same claim. Keep each answer tight (about 2–4 sentences) and faithful to "
+        "cited passages; do not invent prices, warranties, certifications, or contacts absent "
+        "from the cited evidence. "
         "Each turn must cite one or more catalog passageIds. "
         "Set insufficientSources=false with result when evidence supports the draft; otherwise "
         '{"insufficientSources":true,"result":null}. Human approval is mandatory; this is only a proposal.\n'
@@ -137,7 +142,9 @@ def prompt(passages: dict[str, Any], hint: str, media: dict[str, Any] | None = N
     if media:
         instructions += (
             "Optional image mediaSuggestions and coverAssetId must use catalog assetIds linked to cited "
-            "source versionIds. Prefer image covers. Omit media when none fits.\n"
+            "source versionIds. Prefer image covers. Treat media as optional scene support — never force "
+            "a source attachment to become the cover when no catalog image clearly fits. Omit media "
+            "when none fits.\n"
         )
     return instructions + __import__("json").dumps(
         {

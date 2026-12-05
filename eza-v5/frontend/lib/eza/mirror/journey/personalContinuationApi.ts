@@ -5,7 +5,7 @@
  */
 
 import { buildApiUrl } from '@/lib/apiUrl';
-import { getToken } from '@/lib/auth';
+import { getAuthToken } from '@/lib/eza/authTokenStore';
 import {
   parseYansiV2AnswerResponse,
   type YansiV2AnswerResult,
@@ -56,7 +56,9 @@ function authHeaders(): HeadersInit {
     Accept: 'application/json',
     'Content-Type': 'application/json',
   };
-  const token = getToken();
+  // BiligN / Standalone session lives in authTokenStore (localStorage eza_token),
+  // not the legacy Cookies access_token used by @/lib/auth.getToken.
+  const token = getAuthToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   return headers;
 }
@@ -123,7 +125,7 @@ export async function resumePersonalContinuation(input: {
   if (!slug || !Number.isInteger(publicationVersion) || publicationVersion < 1) {
     return { ok: false, disabled: false, code: 'invalid_request', message: 'Geçersiz istek.' };
   }
-  if (!getToken()) {
+  if (!getAuthToken()) {
     return {
       ok: false,
       disabled: false,
@@ -344,7 +346,7 @@ export async function answerPersonalContinuation(input: {
       message: 'Geçersiz istek.',
     };
   }
-  if (!getToken()) {
+  if (!getAuthToken()) {
     return {
       ok: false,
       code: 'unauthenticated',

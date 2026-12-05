@@ -1209,7 +1209,6 @@ export default function BusinessYansiConversationCreate({
                 ? { ...row, uploadedAssetId: saved.id, uploadedRevision: saved.revision, assetId: saved.id }
                 : row,
             );
-            if (!coverAssetId) coverAssetId = saved.id;
           } else if (att.kind === 'video') {
             const saved = await uploadBrandVideo(businessId, att.file, {
               title: att.label.replace(/\.[^.]+$/, '').slice(0, 120) || 'Video',
@@ -1228,14 +1227,8 @@ export default function BusinessYansiConversationCreate({
       }
 
       const brandAssetIds = collectBrandAssetIds(workingAttachments);
-      if (!coverAssetId) {
-        const firstImage = workingAttachments.find(
-          (a) =>
-            (a.kind === 'image' || a.kind === 'library') &&
-            resolveMediaAssetId(a),
-        );
-        if (firstImage) coverAssetId = resolveMediaAssetId(firstImage) || '';
-      }
+      // Cover stays explicit (review picker / proposal suggestion). Composer
+      // attachments remain generation sources only — never auto-promoted.
 
       // 2) Prepare creator text (+ optional Knowledge Pool picks + brand asset refs).
       // Never re-submit auto-prepared private pins as existingKnowledgeVersionIds —
