@@ -151,8 +151,10 @@ async def lifespan(app: FastAPI):
         if inprocess_worker_enabled() and enabled() and analyzer_ready() and credentials_ready():
             from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+            from backend.core.utils.database_url import normalize_async_database_url
+
             observe_stop = asyncio.Event()
-            db_url = get_settings().DATABASE_URL
+            db_url = normalize_async_database_url(get_settings().DATABASE_URL)
             observe_engine = create_async_engine(db_url)
             observe_factory = async_sessionmaker(observe_engine, expire_on_commit=False)
 

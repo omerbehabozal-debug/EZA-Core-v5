@@ -74,8 +74,9 @@ async def serve(
 
 def main() -> None:
     from backend.config import settings
+    from backend.core.utils.database_url import normalize_async_database_url
 
-    engine = create_async_engine(settings.DATABASE_URL)
+    engine = create_async_engine(normalize_async_database_url(settings.DATABASE_URL))
     factory = async_sessionmaker(engine, expire_on_commit=False)
 
     async def close() -> None:
