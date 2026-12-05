@@ -31,9 +31,55 @@ from backend.services.business_yansi.service import fail, source_hash, uid
 BLOCK_TYPES = {"image": "image", "video": "video", "place": "map", "link": "link"}
 _FORBIDDEN = {"url", "locator", "latitude", "longitude", "path", "file", "src", "href", "coordinates"}
 
+# Heuristic tokens for screenshot / UI chrome covers (title, caption, observation text).
+_UNSUITABLE_COVER_TOKENS = frozenset({
+    "screenshot", "screenshots", "screen shot", "screen-shot",
+    "ekran görüntüsü", "ekran goruntusu", "ekrangörüntüsü", "ekrangoruntusu",
+    "ui", "gui", "hud", "overlay", "overlays",
+    "menu", "menus", "menü", "menuler", "menüler",
+    "toolbar", "statusbar", "status bar", "taskbar", "navbar", "nav bar",
+    "chat bubble", "chat bubbles", "message bubble", "message bubbles",
+    "app screen", "appscreen", "mockup", "wireframe",
+    "desktop ui", "mobile ui", "interface screenshot",
+})
+
 
 def empty_plan(count=8):
     return {"coverAssetId": None, "blocks": [[] for _ in range(count)], "seal": None}
+
+
+def is_unsuitable_cover_candidate(
+    *,
+    title: str | None = None,
+    caption: str | None = None,
+    visible_text: str | None = None,
+    summary: str | None = None,
+    tags: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """True when metadata suggests a screenshot / UI / menu / unrelated-text cover.
+
+    Pure heuristic for proposal + review guidance. Does not revoke coverEligible
+    for already-published seals; creators may still pick explicitly.
+    """
+    parts: list[str] = []
+    for value in (title, caption, visible_text, summary):
+        if isinstance(value, str) and value.strip():
+            parts.append(value)
+    if tags:
+        parts.extend(str(tag) for tag in tags if isinstance(tag, str) and tag.strip())
+    if not parts:
+        return False
+    blob = " ".join(parts).casefold()
+    # Dense unrelated UI chrome often leaves many short UI words in visible_text.
+    if visible_text and len(visible_text.strip()) >= 24:
+        ui_hits = sum(
+            1
+            for token in ("menu", "file", "edit", "view", "help", "settings", "window")
+            if token in blob
+        )
+        if ui_hits >= 3:
+            return True
+    return any(token in blob for token in _UNSUITABLE_COVER_TOKENS)
 
 
 def media_identity(plan):
@@ -267,9 +313,18 @@ async def studio_media_catalog(db, business_id, version_ids):
             kind = BLOCK_TYPES.get(asset.asset_type)
             if kind is None or not studio_public_video_compatible(asset) or (key not in catalog and len(catalog) >= 32):
                 continue
+            title = asset.title[:120]
+            caption = (asset.caption or "")[:160]
+            cover_eligible = kind in {"image", "video"} and video_may_be_cover(asset)
+            # Soft suitability hint for proposal prompts — does not revoke coverEligible.
+            cover_suitable = cover_eligible and not (
+                kind == "image"
+                and is_unsuitable_cover_candidate(title=title, caption=caption)
+            )
             row = catalog.setdefault(key, {
-                "type": kind, "title": asset.title[:120], "caption": (asset.caption or "")[:160],
-                "coverEligible": kind in {"image", "video"} and video_may_be_cover(asset),
+                "type": kind, "title": title, "caption": caption,
+                "coverEligible": cover_eligible,
+                "coverSuitable": cover_suitable,
                 "sourceVersionIds": [],
             })
             if str(source_id) not in row["sourceVersionIds"]:

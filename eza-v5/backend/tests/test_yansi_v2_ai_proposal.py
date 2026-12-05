@@ -332,14 +332,94 @@ async def test_http_proposal_and_apply(ready, monkeypatch):
         assert await s.db.scalar(select(func.count(BusinessYansiDraft.id))) == 0
 
 
-def test_proposal_prompt_v11_quality_guidance_and_cover_optionality():
+def test_proposal_prompt_v12_quality_guidance_and_cover_optionality():
     text = v2ai.prompt(
         {"p1": {"text": "The kiln is heated with wood each morning.", "versionId": "v1"}},
         "wood kiln care",
-        {"a1": {"sourceVersionIds": ["v1"], "kind": "image"}},
+        {"a1": {"sourceVersionIds": ["v1"], "kind": "image", "coverSuitable": True}},
     )
-    assert v2ai.PROMPT_VERSION == "yansi-v2-ai-proposal-v1.1"
+    assert v2ai.PROMPT_VERSION == "yansi-v2-ai-proposal-v1.2"
     assert "concrete curiosity hook" in text
     assert "Why choose us?" in text
     assert "never force" in text
+    assert "creator's intention" in text
+    assert "intellectual opening" in text
+    assert "every Business brand" in text
+    assert "do not repeat the same assetId" in text
+    assert "screenshots" in text
+    assert "coverSuitable" in text
     assert "wood kiln care" in text
+
+
+def test_validate_proposal_skips_unsuitable_cover_and_dedupes_media():
+    passages = {
+        "passage01": {
+            "text": "The kiln is heated with wood each morning before the first batch.",
+            "versionId": "v1",
+            "version": 1,
+            "contentHash": "h1",
+            "passageHash": "ph1",
+            "start": 0,
+            "end": 60,
+        }
+    }
+    media = {
+        "shot": {
+            "type": "image",
+            "title": "Dashboard screenshot with menus",
+            "caption": "UI overlay",
+            "coverEligible": True,
+            "coverSuitable": False,
+            "sourceVersionIds": ["v1"],
+        },
+        "scene": {
+            "type": "image",
+            "title": "Wood kiln at dawn",
+            "caption": "workshop",
+            "coverEligible": True,
+            "coverSuitable": True,
+            "sourceVersionIds": ["v1"],
+        },
+    }
+    raw = {
+        "insufficientSources": False,
+        "result": {
+            "title": "Morning kiln care",
+            "summary": "How the workshop wakes the kiln.",
+            "curiosityQuestion": "Why heat the kiln with wood each morning?",
+            "coverAssetId": "shot",
+            "coverReason": "first upload",
+            "rationale": "grounded",
+            "turns": [
+                {
+                    "stepIndex": 1,
+                    "question": "Why heat the kiln with wood each morning?",
+                    "answer": "The kiln is heated with wood each morning before the first batch.",
+                    "evidence": [{"passageId": "passage01"}],
+                    "mediaSuggestions": [
+                        {"assetId": "scene", "reason": "scene"},
+                        {"assetId": "scene", "reason": "repeat"},
+                    ],
+                }
+            ],
+        },
+    }
+    snapshot = {
+        "sources": [
+            {
+                "versionId": "v1",
+                "version": 1,
+                "contentHash": "h1",
+                "content": passages["passage01"]["text"],
+            }
+        ]
+    }
+    out = v2ai.validate_proposal(raw, passages, snapshot, media)
+    assert out["insufficientSources"] is False
+    assert out["result"]["coverSuggestion"] is None
+    codes = {w["code"] for w in out["warnings"]}
+    assert "cover_unsuitable" in codes
+    assert out["result"]["turns"][0]["mediaSuggestions"] == [
+        {"assetId": "scene", "type": "image", "reason": "scene"}
+    ]
+    assert "media_repeated" in codes

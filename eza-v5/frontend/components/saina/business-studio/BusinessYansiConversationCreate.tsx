@@ -74,9 +74,11 @@ import {
   COVER_NONE_YET_MESSAGE,
   emptyConversationLocalDraft,
   formatConversationProposalWarning,
+  isUnsuitableCoverCandidate,
   moveTurn,
   normalizeConversationLocalDraft,
   readConversationDraftStorage,
+  recommendSuitableCoverAssetId,
   removeTurn,
   validateConversationCompose,
   writeConversationDraftStorage,
@@ -394,6 +396,18 @@ export default function BusinessYansiConversationCreate({
     [images, draft.coverAssetId],
   );
 
+  const recommendedCoverAssetId = useMemo(
+    () => recommendSuitableCoverAssetId(images),
+    [images],
+  );
+  const recommendedCoverTitle = useMemo(() => {
+    if (!recommendedCoverAssetId) return null;
+    return images.find((a) => a.id === recommendedCoverAssetId)?.title || null;
+  }, [images, recommendedCoverAssetId]);
+  const selectedCoverUnsuitable = Boolean(
+    selectedCover && isUnsuitableCoverCandidate(selectedCover),
+  );
+
   const photoDraft = useMemo(
     () =>
       normalizePhotoDraft({
@@ -422,7 +436,11 @@ export default function BusinessYansiConversationCreate({
     Boolean(proposalResult) &&
     !proposalResult?.coverSuggestion?.assetId &&
     coverLibraryEmpty &&
-    !proposalWarningViews.some((w) => w.code === 'cover_skipped' || w.code === 'cover_not_eligible');
+    !proposalWarningViews.some((w) =>
+      ['cover_skipped', 'cover_not_eligible', 'cover_unsuitable', 'cover_recommend'].includes(
+        w.code,
+      ),
+    );
 
   function rememberDraft(dto: YansiV2ConversationDraftDto) {
     upsertConversationDraftIndex(businessId, dto);
@@ -2633,6 +2651,56 @@ export default function BusinessYansiConversationCreate({
                       {!draft.coverAssetId ? (
                         <p className="biz-card-meta" data-testid="biz-conv-review-coverless-note">
                           Kapaksız yayın public bağlantıyla açılır; Keşfet’te görünmez.
+                        </p>
+                      ) : null}
+                      {!draft.coverAssetId && recommendedCoverAssetId ? (
+                        <div
+                          className="biz-notice"
+                          role="status"
+                          data-testid="biz-conv-cover-recommend"
+                        >
+                          <p>
+                            Kütüphanede kapak için daha uygun bir görsel var
+                            {recommendedCoverTitle ? ` (“${recommendedCoverTitle}”)` : ''}.
+                          </p>
+                          <button
+                            type="button"
+                            className="biz-btn-ghost"
+                            data-testid="biz-conv-cover-recommend-apply"
+                            disabled={locked}
+                            onClick={() =>
+                              persist({ ...draft, coverAssetId: recommendedCoverAssetId })
+                            }
+                          >
+                            Önerilen kapağı seç
+                          </button>
+                        </div>
+                      ) : null}
+                      {selectedCoverUnsuitable ? (
+                        <p
+                          className="biz-notice"
+                          role="status"
+                          data-testid="biz-conv-cover-unsuitable"
+                        >
+                          Seçili kapak ekran görüntüsü / arayüz metni gibi görünüyor. Daha
+                          uygun bir sahne seçin, yükleyin veya AI kapak üretin.
+                          {recommendedCoverAssetId &&
+                          recommendedCoverAssetId !== draft.coverAssetId ? (
+                            <>
+                              {' '}
+                              <button
+                                type="button"
+                                className="biz-btn-ghost"
+                                data-testid="biz-conv-cover-unsuitable-switch"
+                                disabled={locked}
+                                onClick={() =>
+                                  persist({ ...draft, coverAssetId: recommendedCoverAssetId })
+                                }
+                              >
+                                Uygun adaya geç
+                              </button>
+                            </>
+                          ) : null}
                         </p>
                       ) : null}
                       {draft.draftId && draft.revision != null ? (

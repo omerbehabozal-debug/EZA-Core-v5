@@ -416,7 +416,38 @@ export function conversationErrorMessage(error: { code?: string; message?: strin
 export const COVER_NONE_YET_MESSAGE =
   'Henüz kapak seçilmedi. İnceleme aşamasında kapak ekleyebilirsiniz.';
 
-const COVER_SKIP_CODES = new Set(['cover_skipped', 'cover_not_eligible']);
+const COVER_SOFT_CODES = new Set([
+  'cover_skipped',
+  'cover_not_eligible',
+  'cover_unsuitable',
+  'cover_recommend',
+  'media_repeated',
+]);
+
+/** Heuristic: screenshot / UI / menu metadata is a weak cover candidate. */
+const UNSUITABLE_COVER_RE =
+  /screenshot|screen[\s-]?shot|ekran\s*g[oö]r[uü]nt[uü]s[uü]|mockup|wireframe|chat\s*bubble|message\s*bubble|app\s*screen|toolbar|statusbar|taskbar|navbar|\bui\b|\bgui\b|\bhud\b|\boverlay\b|\bmenu\b|\bmenü\b/i;
+
+export function isUnsuitableCoverCandidate(input: {
+  title?: string | null;
+  caption?: string | null;
+}): boolean {
+  const blob = `${input.title || ''} ${input.caption || ''}`.trim();
+  if (!blob) return false;
+  return UNSUITABLE_COVER_RE.test(blob);
+}
+
+/** First library image that does not look like a screenshot/UI cover. */
+export function recommendSuitableCoverAssetId(
+  images: Array<{ id: string; title?: string | null; caption?: string | null }>,
+): string | null {
+  for (const image of images) {
+    if (!image?.id) continue;
+    if (isUnsuitableCoverCandidate(image)) continue;
+    return image.id;
+  }
+  return null;
+}
 
 /**
  * Map proposal warnings for UI. Cover eligibility skips stay notices (proposal still valid).
@@ -427,8 +458,11 @@ export function formatConversationProposalWarning(
   opts: { coverLibraryEmpty: boolean },
 ): { code: string; message: string; soft: boolean } {
   const code = String(warning.code || '');
-  if (COVER_SKIP_CODES.has(code)) {
-    if (opts.coverLibraryEmpty) {
+  if (COVER_SOFT_CODES.has(code)) {
+    if (
+      opts.coverLibraryEmpty &&
+      (code === 'cover_skipped' || code === 'cover_not_eligible' || code === 'cover_unsuitable')
+    ) {
       return { code, message: COVER_NONE_YET_MESSAGE, soft: true };
     }
     return {
