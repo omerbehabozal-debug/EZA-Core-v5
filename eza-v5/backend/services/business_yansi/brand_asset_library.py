@@ -394,6 +394,7 @@ class KnowledgeDecisionSnapshot:
     item_id: object
     status: str
     public_allowed: bool
+    category: str
 
 
 async def _asset_decision(db, business_id, asset_id, *, lock: bool = False) -> AssetDecisionSnapshot:
@@ -465,7 +466,14 @@ async def _asset_row(db, business_id, asset_id, lock=False):
 
 
 async def _knowledge_decision_for_link(db, business_id, version_id) -> KnowledgeDecisionSnapshot:
-    """Authoritative Knowledge eligibility for set_links. Does not trust the identity map."""
+    """Authoritative Knowledge eligibility for set_links. Does not trust the identity map.
+
+    Pool / public knowledge still requires public_allowed.
+    Private Business simple / media-observation sources may be linked for Studio
+    generation catalogs without becoming public grounding.
+    """
+    from backend.services.business_yansi.studio import is_studio_private_source_category
+
     with db.no_autoflush:
         current = await db.execute(
             select(
@@ -474,16 +482,19 @@ async def _knowledge_decision_for_link(db, business_id, version_id) -> Knowledge
                 Knowledge.item_id,
                 Knowledge.status,
                 Knowledge.public_allowed,
+                Knowledge.category,
             ).where(
                 Knowledge.id == uid(version_id),
                 Knowledge.business_id == uid(business_id),
             )
         )
         locked = current.one_or_none()
+    category = str(getattr(locked, "category", "") or "") if locked is not None else ""
+    private_ok = is_studio_private_source_category(category)
     if (
         locked is None
         or str(locked.status) != "published"
-        or not bool(locked.public_allowed)
+        or (not bool(locked.public_allowed) and not private_ok)
     ):
         fail("published_knowledge_required", 422)
     return KnowledgeDecisionSnapshot(
@@ -492,6 +503,7 @@ async def _knowledge_decision_for_link(db, business_id, version_id) -> Knowledge
         item_id=locked.item_id,
         status=str(locked.status),
         public_allowed=bool(locked.public_allowed),
+        category=category,
     )
 
 

@@ -215,3 +215,40 @@ def public_media_allowed(*, asset, link, knowledge, profile, organization):
     same_version = str(link.confirmed_version_id) == str(knowledge.id) and str(link.item_id) == str(knowledge.item_id)
     same_asset = str(link.asset_id) == str(asset.id)
     return bool(same_brand and same_version and same_asset)
+
+
+def studio_generation_media_allowed(*, asset, link, knowledge, profile, organization):
+    """Studio / V2 proposal catalog eligibility (not public exposure).
+
+    Public media stays on the public_media_allowed path. Additionally admits a
+    published public asset confirmed on a tenant-owned private simple/observation
+    knowledge version so generation can suggest the creator's uploaded media.
+    """
+    if public_media_allowed(
+        asset=asset, link=link, knowledge=knowledge, profile=profile, organization=organization
+    ):
+        return True
+    if asset is None or link is None or knowledge is None or not _active(profile) or not _active(organization):
+        return False
+    if not _published_public(asset):
+        return False
+    if getattr(knowledge, "status", None) != "published" or getattr(knowledge, "approved_by", None) is None:
+        return False
+    from backend.services.business_yansi.studio import is_studio_private_source_category
+
+    if not is_studio_private_source_category(getattr(knowledge, "category", None)):
+        return False
+    if getattr(link, "status", None) != "active":
+        return False
+    same_brand = (
+        str(asset.business_id)
+        == str(link.business_id)
+        == str(knowledge.business_id)
+        == str(profile.id)
+        == str(organization.id)
+    )
+    same_version = str(link.confirmed_version_id) == str(knowledge.id) and str(link.item_id) == str(
+        knowledge.item_id
+    )
+    same_asset = str(link.asset_id) == str(asset.id)
+    return bool(same_brand and same_version and same_asset)

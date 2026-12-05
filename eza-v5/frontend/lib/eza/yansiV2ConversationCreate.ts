@@ -375,6 +375,12 @@ export function conversationErrorMessage(error: { code?: string; message?: strin
     asset_not_published: 'Medya yayımlanmış ve kamuya açık olmalıdır.',
     knowledge_source_not_ready:
       'Seçilen bilgi havuzu kaydı yayımlanmış olmalıdır. Otomatik hazırlanan kaynaklar için yeniden deneyin.',
+    studio_source_unavailable:
+      'Hazırlanan içerik kaynağına şu an erişilemiyor. Kaynaklarınız duruyor; yeniden deneyin veya Elle yaz ile devam edin.',
+    studio_snapshot_stale:
+      'Kaynaklar değişti veya geri alındı. Lütfen kaynakları yenileyip tekrar deneyin.',
+    published_knowledge_required:
+      'Medya bağlantısı için uygun bir bilgi kaydı gerekli. Hazırlanan kaynaklarla yeniden deneyin.',
     slug_taken: 'Bu slug kullanımda.',
     invalid_title: 'Başlık geçersiz.',
     invalid_transition: 'Bu durum geçişi izinli değil.',
@@ -392,7 +398,17 @@ export function conversationErrorMessage(error: { code?: string; message?: strin
       'Harici HTTPS video ile yeni yayın beta kapsamında desteklenmiyor. Görsel yayın kullanın.',
   };
   if (code && map[code]) return map[code];
-  if (error instanceof Error) return error.message;
+  // Never surface raw technical codes to creators.
+  if (code && /^[a-z][a-z0-9_]*$/.test(code) && code.includes('_')) {
+    return 'İşlem tamamlanamadı. Kaynaklarınız duruyor; yeniden deneyebilir veya Elle yaz ile devam edebilirsiniz.';
+  }
+  if (error instanceof Error) {
+    const msg = error.message || '';
+    if (/^[a-z][a-z0-9_]*$/.test(msg) && msg.includes('_')) {
+      return 'İşlem tamamlanamadı. Kaynaklarınız duruyor; yeniden deneyebilir veya Elle yaz ile devam edebilirsiniz.';
+    }
+    return msg || 'İşlem başarısız oldu.';
+  }
   return 'İşlem başarısız oldu.';
 }
 

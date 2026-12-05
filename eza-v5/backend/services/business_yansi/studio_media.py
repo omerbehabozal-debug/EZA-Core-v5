@@ -20,7 +20,11 @@ from backend.models.business_brand_assets import BusinessKnowledgeAssetLink as L
 from backend.models.business_yansi import BusinessKnowledgeVersion as Knowledge
 from backend.models.business_yansi import BusinessProfile
 from backend.models.production import Organization
-from backend.services.business_yansi.brand_assets import public_media_allowed, validate_https_url
+from backend.services.business_yansi.brand_assets import (
+    public_media_allowed,
+    studio_generation_media_allowed,
+    validate_https_url,
+)
 from backend.services.business_yansi.service import fail, source_hash, uid
 
 
@@ -197,16 +201,21 @@ def plan_is_live(steps, plan, grouped):
     return cover in covers
 
 
-async def eligible_for_versions(db, business_id, version_ids):
+async def eligible_for_versions(db, business_id, version_ids, *, for_studio_generation: bool = False):
     """Rebuild the live eligible pool from current DB attributes.
 
     Callers hold business_media_lock so concurrent archive/link writers wait.
     populate_existing refreshes identity-map rows for pool members only; reads run
     under no_autoflush so unrelated pending ORM rows are not silently persisted.
+
+    ``for_studio_generation`` admits public assets linked to private Business
+    simple/observation sources for proposal catalogs only. Publication paths
+    keep the public_media_allowed gate (default).
     """
     business = uid(business_id)
     ids = [uid(value) for value in version_ids]
     fresh = {"populate_existing": True}
+    allow = studio_generation_media_allowed if for_studio_generation else public_media_allowed
     with db.no_autoflush:
         profile = await db.get(BusinessProfile, business, **fresh)
         organization = await db.get(Organization, business, **fresh)
@@ -234,7 +243,7 @@ async def eligible_for_versions(db, business_id, version_ids):
         for link in links:
             asset = assets.get(link.asset_id)
             knowledge = by_id.get(link.confirmed_version_id)
-            if public_media_allowed(asset=asset, link=link, knowledge=knowledge, profile=profile, organization=organization):
+            if allow(asset=asset, link=link, knowledge=knowledge, profile=profile, organization=organization):
                 grouped[knowledge.id].append(asset)
         return grouped
 
@@ -248,7 +257,9 @@ def studio_public_video_compatible(asset):
 
 async def studio_media_catalog(db, business_id, version_ids):
     """Bound the provider input to eligible display metadata and opaque IDs."""
-    grouped = await eligible_for_versions(db, business_id, sorted(version_ids))
+    grouped = await eligible_for_versions(
+        db, business_id, sorted(version_ids), for_studio_generation=True
+    )
     catalog = {}
     for source_id, assets in sorted(grouped.items(), key=lambda pair: str(pair[0])):
         for asset in sorted(assets, key=lambda item: str(item.id)):

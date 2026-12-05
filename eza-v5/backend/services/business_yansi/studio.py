@@ -12,9 +12,18 @@ from backend.core.schemas.business_studio import (
     PROMPT_VERSION,
 )
 from backend.models.business_studio import BusinessStudioGeneration as Job, BusinessStudioUsage as Usage
+from backend.models.business_yansi import BusinessKnowledgeVersion as Knowledge
 from backend.models.business_yansi import BusinessProfile
 from backend.services.business_yansi import service as business
 from .studio_validation import canonical_hash, digest, validate_snapshot, validate_candidate, safe_content
+
+# Private Business simple-create / media-observation sources stay out of
+# published_knowledge (publicAllowed=false) but are tenant-owned, published,
+# and explicitly pin-admissible for Studio / V2 proposal admission.
+STUDIO_PRIVATE_SOURCE_CATEGORIES = frozenset({
+    'business_simple_source',
+    'business_media_observation',
+})
 
 
 @dataclass(frozen=True)
@@ -29,9 +38,47 @@ class Limits:
     timeout_seconds: int = 60
 
 
+def is_studio_private_source_category(category: str | None) -> bool:
+    return (category or '').strip() in STUDIO_PRIVATE_SOURCE_CATEGORIES
+
+
+async def admit_studio_sources(db, business_id, ids, *, fresh=False):
+    """Resolve Studio-admissible knowledge for an explicit pin list.
+
+    Includes:
+    - public published knowledge (same contract as published_knowledge)
+    - private Business simple / media-observation categories when published +
+      approved for this tenant (never promoted into public projections)
+    """
+    wanted = [business.uid(i) for i in ids]
+    if not wanted:
+        return []
+    query = (
+        select(Knowledge)
+        .where(
+            Knowledge.business_id == business.uid(business_id),
+            Knowledge.id.in_(wanted),
+            Knowledge.status == 'published',
+            Knowledge.approved_by.is_not(None),
+        )
+        .order_by(Knowledge.id)
+        .execution_options(populate_existing=fresh)
+    )
+    if fresh:
+        with db.no_autoflush:
+            rows = list((await db.scalars(query)).all())
+    else:
+        rows = list((await db.scalars(query)).all())
+    admitted = []
+    for row in rows:
+        if bool(row.public_allowed) or is_studio_private_source_category(row.category):
+            admitted.append(row)
+    return admitted
+
+
 async def snapshot_sources(db, business_id, ids):
-    rows = await business.published_knowledge(db, business_id, [str(i) for i in ids], fresh=True)
-    if len(rows) != len(set(ids)):
+    rows = await admit_studio_sources(db, business_id, [str(i) for i in ids], fresh=True)
+    if len(rows) != len(set(str(i) for i in ids)):
         business.fail('studio_source_unavailable', 422)
     sources = []
     for row in sorted(rows, key=lambda r: str(r.id)):

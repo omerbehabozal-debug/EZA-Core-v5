@@ -89,7 +89,8 @@ const ERROR_TR: Record<string, string> = {
   studio_model_or_pricing_not_configured: 'AI modeli veya fiyatlandırma yapılandırılmamış.',
   studio_idempotency_conflict: 'Aynı işlem anahtarı farklı bir istekle kullanılmış. Yeni bir üretim başlatın.',
   studio_snapshot_stale: 'Kaynaklar değişti veya geri alındı. Lütfen kaynakları yenileyip tekrar deneyin.',
-  studio_source_unavailable: 'Seçilen kaynaklardan biri artık yayımlı değil veya erişilemiyor.',
+  studio_source_unavailable:
+    'Hazırlanan içerik kaynağına şu an erişilemiyor. Kaynaklarınız duruyor; yeniden deneyin veya Elle yaz ile devam edin.',
   studio_insufficient_sources: 'Konu önermek için yayımlanmış kaynak yetersiz. Bilgi Havuzu’na onaylı içerik ekleyin.',
   studio_queue_expired: 'Üretim sırası zaman aşımına uğradı. Tekrar deneyebilirsiniz.',
   studio_execution_interrupted: 'Üretim yarıda kesildi. Tekrar deneyebilirsiniz.',

@@ -4020,10 +4020,24 @@ video.biz-asset-preview,
   border: 0;
 }
 
+/*
+ * FINAL_UX minimal composer: single-column, centered ~780px.
+ * Parent `.biz-conv-create-layout` still gets a 2-column desktop grid
+ * (main + aside). Without an aside child that reserved 280–360px track
+ * left the composer column ~340px wide — override the grid here.
+ */
 .biz-conv-create-layout--minimal {
   max-width: 780px;
   width: min(100%, 780px);
   margin: 0 auto;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: stretch;
+}
+
+@media (min-width: 960px) {
+  .biz-conv-create-layout--minimal {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .biz-minimal-composer {
