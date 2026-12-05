@@ -43,7 +43,7 @@ type Props = {
   fixtureCoverUrl?: string | null;
   /** Parallel to turns — fixture image URLs (same index as turnMediaAssetIds). */
   fixtureTurnMediaUrls?: Array<string | null | undefined>;
-  /** 08A — immersive Deneyimle preview (fullscreen cover background). */
+  /** 08A — immersive Keşfet / Deneyimle preview (fullscreen cover background). */
   fullscreen?: boolean;
 };
 
@@ -254,49 +254,68 @@ export default function YansiStudioDraftPreview({
 
   if (mode === 'discover') {
     return (
-      <div className="biz-conv-preview-stack" data-testid="biz-conv-preview-stack">
-        <div className="biz-conv-preview-device" data-testid="biz-conv-preview-discover">
-          <YansiProductCard
-            title={preview.title}
-            summary={preview.curiosityQuestion}
-            sceneImageUrl={coverUrl}
-            className="saina-discover-card--editorial"
-            testIdPrefix="biz-conv-discover-card"
-            kicker={
-              brandName ? (
-                <p className="saina-discover-card__identity" data-testid="biz-conv-preview-brand">
-                  {brandName}
-                </p>
-              ) : null
-            }
-            footer={
-              <div className="saina-discover-card__actions">
-                <button
-                  type="button"
-                  className="saina-discover-card__cta"
-                  disabled
-                  aria-disabled="true"
-                  data-testid="biz-conv-preview-discover-cta"
-                  title="Önizleme — canlı Keşfet açılmaz"
-                >
-                  <span className="saina-discover-card__cta-label">{SAINA_DISCOVER_OPEN_CTA}</span>
-                  <span className="saina-discover-card__cta-short" aria-hidden>
-                    {SAINA_DISCOVER_OPEN_CTA_SHORT}
-                  </span>
-                  <span className="saina-discover-card__cta-mobile">Deneyimle</span>
-                </button>
-              </div>
-            }
-          />
-          <p className="biz-card-meta" data-testid="biz-conv-preview-discover-note">
-            Studio önizlemesi · Keşfet feed’e düşmez · tıklama kapalı
-          </p>
-          {!coverUrl && preview.coverTitle ? (
-            <p className="biz-card-meta">Kapak: {preview.coverTitle}</p>
-          ) : null}
-          <p className="biz-card-meta" data-testid="biz-conv-preview-curiosity">
-            Merak sorusu: {preview.curiosityQuestion}
-          </p>
+      <div
+        className={`biz-conv-preview-stack${fullscreen ? ' biz-conv-preview-stack--fullscreen' : ''}`}
+        data-testid="biz-conv-preview-stack"
+        data-fullscreen={fullscreen ? 'true' : 'false'}
+        data-yansi-preview-stack="discover"
+      >
+        <div
+          className={`yansi-studio-discover-preview${
+            fullscreen ? ' yansi-studio-discover-preview--fullscreen' : ''
+          }`}
+          data-testid="biz-conv-preview-discover"
+          data-yansi-studio-preview="discover"
+          data-yansi-preview-fullscreen={fullscreen ? 'true' : 'false'}
+          data-scene-state={coverUrl ? 'cover' : 'empty'}
+        >
+          <StudioExperienceScene sceneUrl={coverUrl} />
+          <div className="biz-conv-preview-device biz-conv-preview-device--over-scene">
+            <YansiProductCard
+              title={preview.title}
+              summary={preview.curiosityQuestion}
+              sceneImageUrl={coverUrl}
+              className="saina-discover-card--editorial"
+              testIdPrefix="biz-conv-discover-card"
+              kicker={
+                brandName ? (
+                  <p className="saina-discover-card__identity" data-testid="biz-conv-preview-brand">
+                    {brandName}
+                  </p>
+                ) : null
+              }
+              footer={
+                <div className="saina-discover-card__actions">
+                  <button
+                    type="button"
+                    className="saina-discover-card__cta"
+                    disabled
+                    aria-disabled="true"
+                    data-testid="biz-conv-preview-discover-cta"
+                    title="Önizleme — canlı Keşfet açılmaz"
+                  >
+                    <span className="saina-discover-card__cta-label">{SAINA_DISCOVER_OPEN_CTA}</span>
+                    <span className="saina-discover-card__cta-short" aria-hidden>
+                      {SAINA_DISCOVER_OPEN_CTA_SHORT}
+                    </span>
+                    <span className="saina-discover-card__cta-mobile">Deneyimle</span>
+                  </button>
+                </div>
+              }
+            />
+            <p className="biz-card-meta biz-conv-preview-over-scene-meta" data-testid="biz-conv-preview-discover-note">
+              Studio önizlemesi · Keşfet feed’e düşmez · tıklama kapalı
+            </p>
+            {!coverUrl && preview.coverTitle ? (
+              <p className="biz-card-meta biz-conv-preview-over-scene-meta">Kapak: {preview.coverTitle}</p>
+            ) : null}
+            <p
+              className="biz-card-meta biz-conv-preview-over-scene-meta"
+              data-testid="biz-conv-preview-curiosity"
+            >
+              Merak sorusu: {preview.curiosityQuestion}
+            </p>
+          </div>
         </div>
         {sources}
       </div>

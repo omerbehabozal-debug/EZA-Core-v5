@@ -51,7 +51,7 @@ describe('YansiStudioDraftPreview', () => {
     vi.clearAllMocks();
   });
 
-  it('renders Keşfet product card with curiosity as summary and disabled CTA', () => {
+  it('renders Keşfet product card over full-bleed cover scene with disabled CTA', async () => {
     render(
       <YansiStudioDraftPreview
         mode="discover"
@@ -61,11 +61,43 @@ describe('YansiStudioDraftPreview', () => {
         coverAssetId="aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
       />,
     );
+    const stage = screen.getByTestId('biz-conv-preview-discover');
+    expect(stage).toHaveAttribute('data-yansi-studio-preview', 'discover');
+    expect(await screen.findByTestId('biz-conv-preview-scene-bleed')).toBeInTheDocument();
+    expect(screen.getByTestId('biz-conv-preview-scene')).toHaveAttribute(
+      'data-yansi-studio-preview-scene',
+      'cover',
+    );
     expect(screen.getByTestId('biz-conv-discover-card')).toBeInTheDocument();
     expect(screen.getByTestId('biz-conv-preview-curiosity')).toHaveTextContent('Fırın nasıl ısınır?');
     expect(screen.getByTestId('biz-conv-preview-discover-cta')).toBeDisabled();
     expect(screen.getByTestId('biz-conv-preview-brand')).toHaveTextContent('Kiln Co');
     expect(screen.getByTestId('biz-conv-preview-sources')).toHaveTextContent('Fırın notu');
+    expect(stage.contains(screen.getByTestId('biz-conv-preview-sources'))).toBe(false);
+  });
+
+  it('keeps Keşfet cover atmosphere when fullscreen FINAL_UX is on', async () => {
+    render(
+      <YansiStudioDraftPreview
+        mode="discover"
+        businessId="bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+        brandName="Kiln Co"
+        preview={preview}
+        fixtureCoverUrl="blob:fixture-cover"
+        fullscreen
+      />,
+    );
+    const stage = screen.getByTestId('biz-conv-preview-discover');
+    expect(stage).toHaveAttribute('data-yansi-preview-fullscreen', 'true');
+    expect(stage.className).toContain('yansi-studio-discover-preview--fullscreen');
+    expect(screen.getByTestId('biz-conv-preview-scene-bleed')).toHaveAttribute(
+      'src',
+      'blob:fixture-cover',
+    );
+    expect(screen.getByTestId('biz-conv-discover-card-image')).toHaveAttribute(
+      'src',
+      'blob:fixture-cover',
+    );
   });
 
   it('renders Deneyimle with MessageList reading plane, scene, locked composer, sources outside', async () => {

@@ -2871,6 +2871,124 @@
   border: 1px solid var(--biz-border);
 }
 
+/*
+ * Keşfet studio preview: same cover atmosphere plane as Deneyimle,
+ * with the editorial Discover card centered over the scene (not a naked strip).
+ */
+.yansi-studio-discover-preview {
+  --yansi-scene-fit: cover;
+  --yansi-scene-pos-x: 50%;
+  --yansi-scene-pos-y: 42%;
+  --yansi-scene-pos: var(--yansi-scene-pos-x) var(--yansi-scene-pos-y);
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.85rem;
+  min-height: min(72vh, 720px);
+  max-height: 820px;
+  overflow: hidden;
+  border-radius: 16px;
+  border: 1px solid var(--biz-border);
+  background: #0c0b0a;
+}
+
+.yansi-studio-discover-preview .yansi-studio-preview-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  pointer-events: none;
+}
+
+.yansi-studio-discover-preview .yansi-studio-preview-scene-stack {
+  position: absolute;
+  inset: 0;
+}
+
+.yansi-studio-discover-preview .yansi-desktop-scene-bleed,
+.yansi-studio-discover-preview .yansi-desktop-scene-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: var(--yansi-scene-fit, cover);
+  object-position: var(--yansi-scene-pos, center);
+  border: 0;
+  box-shadow: none;
+  border-radius: 0;
+}
+
+.yansi-studio-discover-preview .yansi-desktop-scene-bleed {
+  filter: blur(14px) saturate(1.1) brightness(0.92);
+  transform: scale(1.06);
+}
+
+.yansi-studio-discover-preview .yansi-desktop-scene-image[data-yansi-brand-cover='true'] {
+  object-fit: cover;
+  opacity: 0.88;
+  background: #0c0b0a;
+}
+
+.biz-conv-preview-device--over-scene {
+  position: relative;
+  z-index: 1;
+  width: min(100%, 70rem);
+  max-width: min(100%, 70rem);
+  margin: 0 auto;
+  padding: clamp(1rem, 2.8vw, 2rem) clamp(0.85rem, 2vw, 1.5rem);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0.65rem;
+}
+
+.biz-conv-preview-over-scene-meta {
+  color: rgba(232, 220, 202, 0.78);
+  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.45);
+}
+
+.yansi-studio-discover-preview--fullscreen {
+  min-height: 100vh;
+  max-height: none;
+  border-radius: 0;
+  border: none;
+  width: 100vw;
+  max-width: 100vw;
+  margin-left: calc(50% - 50vw);
+}
+
+.yansi-studio-discover-preview--fullscreen .yansi-studio-preview-scene {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+}
+
+@media (max-width: 899px) {
+  .yansi-studio-discover-preview {
+    min-height: min(70vh, 640px);
+    max-height: none;
+  }
+
+  .yansi-studio-discover-preview--fullscreen {
+    min-height: 100dvh;
+    margin-left: 0;
+    width: 100%;
+    max-width: 100%;
+  }
+
+  .biz-conv-preview-device--over-scene {
+    width: min(100%, 380px);
+    max-width: min(100%, 380px);
+  }
+}
+
+/* Aside live Keşfet strip stays compact — scene still present, not viewport-tall. */
+.biz-conv-create-aside .yansi-studio-discover-preview {
+  min-height: 300px;
+  max-height: 460px;
+}
+
 /* 08A.1 — fullscreen Deneyimle preview: cover is the background plane (parity with public) */
 .biz-conv-preview--fullscreen {
   position: relative;

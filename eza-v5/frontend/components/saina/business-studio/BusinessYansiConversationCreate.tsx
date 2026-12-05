@@ -2860,18 +2860,14 @@ export default function BusinessYansiConversationCreate({
 
               {(phase === 'preview' || phase === 'busy') && preview ? (
                 <div
-                  className={`biz-conv-preview${
-                    finalUx && previewTab === 'experience' ? ' biz-conv-preview--fullscreen' : ''
-                  }`}
+                  className={`biz-conv-preview${finalUx ? ' biz-conv-preview--fullscreen' : ''}`}
                   data-testid="biz-conv-preview"
-                  data-fullscreen-preview={
-                    finalUx && previewTab === 'experience' ? 'true' : 'false'
-                  }
+                  data-fullscreen-preview={finalUx ? 'true' : 'false'}
                 >
-                  {!(finalUx && previewTab === 'experience') ? <h3>Önizleme</h3> : null}
+                  {!finalUx ? <h3>Önizleme</h3> : null}
                   <div
                     className={`biz-conv-preview-tabs${
-                      finalUx && previewTab === 'experience' ? ' biz-conv-preview-tabs--overlay' : ''
+                      finalUx ? ' biz-conv-preview-tabs--overlay' : ''
                     }`}
                     role="tablist"
                     aria-label="Önizleme"
@@ -2904,7 +2900,7 @@ export default function BusinessYansiConversationCreate({
                     preview={preview}
                     coverAssetId={draft.coverAssetId || null}
                     turnMediaAssetIds={draft.turns.map((t) => t.mediaAssetId || null)}
-                    fullscreen={finalUx && previewTab === 'experience'}
+                    fullscreen={Boolean(finalUx)}
                   />
 
                   {error ? (
@@ -2914,9 +2910,7 @@ export default function BusinessYansiConversationCreate({
                   ) : null}
 
                   <div
-                    className={`biz-actions${
-                      finalUx && previewTab === 'experience' ? ' biz-actions--preview-overlay' : ''
-                    }`}
+                    className={`biz-actions${finalUx ? ' biz-actions--preview-overlay' : ''}`}
                   >
                     <button
                       type="button"
