@@ -245,6 +245,8 @@ describe('08A.9 Minimal multimodal composer', () => {
       />,
     );
 
+    expect(screen.queryByText(/İçerik stüdyosu/i)).not.toBeInTheDocument();
+
     fireEvent.change(screen.getByTestId('biz-composer-prompt'), {
       target: { value: 'Görseli meraka çevir.' },
     });
@@ -259,9 +261,90 @@ describe('08A.9 Minimal multimodal composer', () => {
     expect(apiMocks.requestYansiV2ConversationProposal).not.toHaveBeenCalled();
     expect(screen.getByTestId('biz-composer-obs-retry')).toBeInTheDocument();
     expect(screen.getByTestId('biz-composer-obs-continue')).toBeInTheDocument();
+    expect(screen.getByTestId('biz-composer-obs-gate').textContent || '').not.toMatch(/aaaaaaaa/i);
 
     fireEvent.click(screen.getByTestId('biz-composer-obs-continue'));
     await waitFor(() => expect(apiMocks.requestYansiV2ConversationProposal).toHaveBeenCalledTimes(1));
     expect(apiMocks.bindBusinessMediaObservations).not.toHaveBeenCalled();
+    // 08A.9.1 — continue-without-analysis must not re-prepare (idempotent reuse).
+    expect(apiMocks.prepareBusinessSources).toHaveBeenCalledTimes(1);
+    expect(apiMocks.uploadBrandImage).toHaveBeenCalledTimes(1);
+    const prepareBody = apiMocks.prepareBusinessSources.mock.calls[0][1];
+    expect(prepareBody.existingKnowledgeVersionIds || []).toEqual([]);
+    expect(prepareBody.idempotencyKey).toBeTruthy();
+    expect(prepareBody.creatorText).toContain('meraka');
+  });
+
+  it('08A.9.1 prompt-only prepare uses idempotency and never requires pool publication', async () => {
+    render(
+      <BusinessYansiConversationCreate
+        businessId={BIZ}
+        assets={[image()]}
+        knowledge={[knowledge()]}
+        role="owner"
+        canEdit
+        startOpen
+        finalUx
+      />,
+    );
+    fireEvent.change(screen.getByTestId('biz-composer-prompt'), {
+      target: { value: 'merak başkası ile başlar' },
+    });
+    fireEvent.click(screen.getByTestId('biz-composer-create'));
+    await waitFor(() => expect(apiMocks.prepareBusinessSources).toHaveBeenCalledTimes(1));
+    const body = apiMocks.prepareBusinessSources.mock.calls[0][1];
+    expect(body.existingKnowledgeVersionIds || []).toEqual([]);
+    expect(body.idempotencyKey).toMatch(/prep/i);
+    await waitFor(() => expect(apiMocks.applyBusinessDirectAiProposal).toHaveBeenCalledTimes(1));
+  });
+
+  it('08A.9.1 analyzed media binds observations then proposes without knowledge_source_not_ready', async () => {
+    const privatePin = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeeeee';
+    apiMocks.uploadBrandImage.mockResolvedValue({
+      ...image(),
+      id: ASSET,
+      revision: 3,
+    });
+    apiMocks.fetchBrandMediaObservation.mockResolvedValue({
+      assetId: ASSET,
+      status: 'ready',
+      summary: 'Gün batımı manzara',
+      tags: ['doğa'],
+      observationsEnabled: true,
+      analyzerReady: true,
+      fullVideoUnderstood: false,
+    });
+    apiMocks.prepareBusinessSources.mockResolvedValue({
+      knowledgeSourcePins: [{ knowledgeVersionId: KV, expectedRevision: 2 }],
+    });
+    apiMocks.bindBusinessMediaObservations.mockResolvedValue({
+      knowledgeSourcePins: [{ knowledgeVersionId: privatePin, expectedRevision: 1 }],
+    });
+
+    render(
+      <BusinessYansiConversationCreate
+        businessId={BIZ}
+        assets={[image()]}
+        knowledge={[knowledge()]}
+        role="owner"
+        canEdit
+        startOpen
+        finalUx
+      />,
+    );
+    fireEvent.change(screen.getByTestId('biz-composer-prompt'), {
+      target: { value: 'Doğa ve dengeyi anlat.' },
+    });
+    fireEvent.change(screen.getByTestId('biz-composer-photo-input'), {
+      target: { files: [new File(['img'], 'Doga.jpg', { type: 'image/jpeg' })] },
+    });
+    fireEvent.click(screen.getByTestId('biz-composer-create'));
+
+    await waitFor(() => expect(apiMocks.bindBusinessMediaObservations).toHaveBeenCalledTimes(1));
+    expect(apiMocks.bindBusinessMediaObservations.mock.calls[0][1].assetIds).toEqual([ASSET]);
+    await waitFor(() => expect(apiMocks.requestYansiV2ConversationProposal).toHaveBeenCalledTimes(1));
+    const sourceIds = apiMocks.requestYansiV2ConversationProposal.mock.calls[0][1].sourceVersionIds;
+    expect(sourceIds).toEqual(expect.arrayContaining([KV, privatePin]));
+    expect(apiMocks.prepareBusinessSources.mock.calls[0][1].existingKnowledgeVersionIds || []).toEqual([]);
   });
 });

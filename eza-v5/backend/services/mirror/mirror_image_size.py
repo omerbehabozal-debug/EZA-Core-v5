@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Canonical Mirror scene image size for OpenAI Images API (gpt-image-1)."""
+"""Canonical Mirror scene image size for OpenAI Images API (GPT Image family)."""
 
 from __future__ import annotations
 
-# Provider-supported sizes for gpt-image-1 (API `size` parameter).
+# Provider-supported sizes for current GPT Image models (API `size` parameter).
 MIRROR_OPENAI_ALLOWED_IMAGE_SIZES = frozenset(
     {"1024x1024", "1024x1536", "1536x1024", "auto"}
 )

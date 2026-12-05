@@ -45,6 +45,7 @@ import {
 } from '@/lib/eza/businessDirectApi';
 import {
   buildObservationGate,
+  buildPrepareTextFingerprint,
   buildProposeTopicHint,
   collectBrandAssetIds,
   collectPrepareKnowledgeIds,
@@ -341,6 +342,11 @@ export default function BusinessYansiConversationCreate({
   const preparePdfOpKeyRef = useRef<string | null>(null);
   const preparePdfFileKeyRef = useRef<string | null>(null);
   const prepareTextOpKeyRef = useRef<string | null>(null);
+  const prepareTextFingerprintRef = useRef<string | null>(null);
+  /** Pins from last successful prepare for this fingerprint — retry/skip-analysis reuse. */
+  const lastPreparePinsRef = useRef<Array<{ knowledgeVersionId: string; expectedRevision: number }> | null>(
+    null,
+  );
   const bindObsOpKeyRef = useRef<string | null>(null);
   const proposeKeyRef = useRef(newIdempotencyKey('v2prop'));
   const actionLock = useRef(false);
@@ -592,6 +598,10 @@ export default function BusinessYansiConversationCreate({
     idempotencyRef.current = newIdempotencyKey('publish');
     proposeKeyRef.current = newIdempotencyKey('v2prop');
     prepareTextOpKeyRef.current = null;
+    prepareTextFingerprintRef.current = null;
+    lastPreparePinsRef.current = null;
+    preparePdfOpKeyRef.current = null;
+    preparePdfFileKeyRef.current = null;
     bindObsOpKeyRef.current = null;
     if (!keepInputs) {
       const empty = emptyConversationLocalDraft();
@@ -933,6 +943,9 @@ export default function BusinessYansiConversationCreate({
     setError(null);
     try {
       let prepareKey: string | undefined;
+      // Only Knowledge Pool picks belong in existingKnowledgeVersionIds — never private
+      // auto-prepared pins from linkedKnowledgeIds (those lack public_allowed).
+      const poolIds = collectPrepareKnowledgeIds(composerAttachments);
       if (opts.pdf) {
         const fileKey = `${opts.pdf.name}:${opts.pdf.size}:${opts.pdf.lastModified}`;
         // Lost/failed response: keep the same logical key for retries of this file.
@@ -942,6 +955,19 @@ export default function BusinessYansiConversationCreate({
           preparePdfFileKeyRef.current = fileKey;
         }
         prepareKey = preparePdfOpKeyRef.current;
+      } else {
+        const fingerprint = buildPrepareTextFingerprint({
+          creatorText: creatorText.trim(),
+          title: draft.title.trim(),
+          poolKnowledgeIds: poolIds,
+          brandAssetIds: draft.coverAssetId ? [draft.coverAssetId] : [],
+        });
+        if (prepareTextFingerprintRef.current !== fingerprint || !prepareTextOpKeyRef.current) {
+          prepareTextOpKeyRef.current = newIdempotencyKey('prep');
+          prepareTextFingerprintRef.current = fingerprint;
+          lastPreparePinsRef.current = null;
+        }
+        prepareKey = prepareTextOpKeyRef.current;
       }
       const prepared = opts.pdf
         ? await prepareBusinessSourcesPdfUpload(businessId, {
@@ -953,13 +979,17 @@ export default function BusinessYansiConversationCreate({
         : await prepareBusinessSources(businessId, {
             creatorText: creatorText.trim() || undefined,
             title: draft.title.trim() || undefined,
-            existingKnowledgeVersionIds: draft.linkedKnowledgeIds,
+            existingKnowledgeVersionIds: poolIds,
             brandAssetIds: draft.coverAssetId ? [draft.coverAssetId] : [],
+            idempotencyKey: prepareKey,
           });
       if (opts.pdf) {
         // Retire completed operation identity so a later identical-file pick is distinct.
         preparePdfOpKeyRef.current = null;
         preparePdfFileKeyRef.current = null;
+      } else {
+        prepareTextOpKeyRef.current = null;
+        prepareTextFingerprintRef.current = null;
       }
       const pins = Array.isArray(prepared.knowledgeSourcePins)
         ? prepared.knowledgeSourcePins
@@ -1207,35 +1237,68 @@ export default function BusinessYansiConversationCreate({
         if (firstImage) coverAssetId = resolveMediaAssetId(firstImage) || '';
       }
 
-      // 2) Prepare creator text (+ optional knowledge picks + brand asset refs). PDFs separate.
+      // 2) Prepare creator text (+ optional Knowledge Pool picks + brand asset refs).
+      // Never re-submit auto-prepared private pins as existingKnowledgeVersionIds —
+      // those are publicAllowed=false and trip knowledge_source_not_ready (08A.9.1).
       setOrchestratorProgress(progressForPhase('preparing'));
-      if (!prepareTextOpKeyRef.current) {
-        prepareTextOpKeyRef.current = newIdempotencyKey('prep');
-      }
       const pdfs = pdfAttachments(workingAttachments);
-      let prepared;
+      const poolKnowledgeIds = collectPrepareKnowledgeIds(workingAttachments);
+      let prepared: { knowledgeSourcePins?: unknown };
       if (pdfs[0]?.file) {
         const pdf = pdfs[0].file;
         const fileKey = `${pdf.name}:${pdf.size}:${pdf.lastModified}`;
         if (preparePdfFileKeyRef.current !== fileKey || !preparePdfOpKeyRef.current) {
           preparePdfOpKeyRef.current = newIdempotencyKey('prep');
           preparePdfFileKeyRef.current = fileKey;
+          lastPreparePinsRef.current = null;
         }
-        prepared = await prepareBusinessSourcesPdfUpload(businessId, {
-          pdf,
-          creatorText: prompt,
-          title: draft.title.trim() || undefined,
-          idempotencyKey: preparePdfOpKeyRef.current,
-        });
-        preparePdfOpKeyRef.current = null;
-        preparePdfFileKeyRef.current = null;
+        if (lastPreparePinsRef.current?.length) {
+          prepared = { knowledgeSourcePins: lastPreparePinsRef.current };
+        } else {
+          // Keep key until apply succeeds so observation-gate retry stays idempotent.
+          prepared = await prepareBusinessSourcesPdfUpload(businessId, {
+            pdf,
+            creatorText: prompt,
+            title: draft.title.trim() || undefined,
+            idempotencyKey: preparePdfOpKeyRef.current,
+          });
+          lastPreparePinsRef.current = Array.isArray(prepared.knowledgeSourcePins)
+            ? (prepared.knowledgeSourcePins as Array<{
+                knowledgeVersionId: string;
+                expectedRevision: number;
+              }>)
+            : null;
+        }
       } else {
-        prepared = await prepareBusinessSources(businessId, {
+        const fingerprint = buildPrepareTextFingerprint({
           creatorText: prompt,
-          title: draft.title.trim() || undefined,
-          existingKnowledgeVersionIds: collectPrepareKnowledgeIds(workingAttachments, linkedIds),
+          title: draft.title.trim(),
+          poolKnowledgeIds,
           brandAssetIds,
         });
+        if (prepareTextFingerprintRef.current !== fingerprint || !prepareTextOpKeyRef.current) {
+          prepareTextOpKeyRef.current = newIdempotencyKey('prep');
+          prepareTextFingerprintRef.current = fingerprint;
+          lastPreparePinsRef.current = null;
+        }
+        if (lastPreparePinsRef.current?.length) {
+          // Same fingerprint already prepared — skip duplicate prepare on continue/retry.
+          prepared = { knowledgeSourcePins: lastPreparePinsRef.current };
+        } else {
+          prepared = await prepareBusinessSources(businessId, {
+            creatorText: prompt,
+            title: draft.title.trim() || undefined,
+            existingKnowledgeVersionIds: poolKnowledgeIds,
+            brandAssetIds,
+            idempotencyKey: prepareTextOpKeyRef.current,
+          });
+          lastPreparePinsRef.current = Array.isArray(prepared.knowledgeSourcePins)
+            ? (prepared.knowledgeSourcePins as Array<{
+                knowledgeVersionId: string;
+                expectedRevision: number;
+              }>)
+            : null;
+        }
       }
       linkedIds = mergePreparedPins(prepared, linkedIds);
       await onKnowledgeChanged?.();
@@ -1266,7 +1329,8 @@ export default function BusinessYansiConversationCreate({
         const gate = buildObservationGate(observationViews);
         if (gate) {
           setObservationGate(gate);
-          setOrchestratorProgress(progressForPhase('observation_gate', gate.message));
+          // Status only — gate UI owns the message (avoid duplicate error text).
+          setOrchestratorProgress(progressForPhase('observation_gate'));
           setPhase('compose');
           setAiBusy(false);
           setPrepareBusy(false);
@@ -1378,9 +1442,13 @@ export default function BusinessYansiConversationCreate({
       setAiStatusLabel('Taslağa uygulandı');
       setResult(null);
       setImageResult(null);
-      // New propose key only after successful apply so retries reuse the same job.
+      // New propose/prepare keys only after successful apply so retries stay idempotent.
       proposeKeyRef.current = newIdempotencyKey('v2prop');
       prepareTextOpKeyRef.current = null;
+      prepareTextFingerprintRef.current = null;
+      lastPreparePinsRef.current = null;
+      preparePdfOpKeyRef.current = null;
+      preparePdfFileKeyRef.current = null;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
         setOrchestratorProgress(progressForPhase('idle'));
@@ -1669,7 +1737,8 @@ export default function BusinessYansiConversationCreate({
       {open ? (
         <div className="biz-studio-panel" data-testid="biz-conv-create-panel">
           <div className="biz-conv-panel-head">
-            <p className="biz-studio-eyebrow">İçerik stüdyosu</p>
+            {/* 08A.9.1 — drop redundant "İçerik stüdyosu" chrome on FINAL_UX composer. */}
+            {!finalUx ? <p className="biz-studio-eyebrow">İçerik stüdyosu</p> : <span />}
             {phase !== 'done' ? (
               <button
                 type="button"

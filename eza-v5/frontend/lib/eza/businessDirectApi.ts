@@ -102,6 +102,8 @@ export async function prepareBusinessSources(
     title?: string | null;
     existingKnowledgeVersionIds?: string[];
     brandAssetIds?: string[];
+    /** Same convention as prepare-upload / bind-observations — retries reuse the key. */
+    idempotencyKey?: string | null;
   }
 ): Promise<PrepareSourcesResult> {
   return businessDirectRequest(
@@ -113,6 +115,7 @@ export async function prepareBusinessSources(
       title: input.title || undefined,
       existingKnowledgeVersionIds: input.existingKnowledgeVersionIds || [],
       brandAssetIds: input.brandAssetIds || [],
+      idempotencyKey: (input.idempotencyKey ?? '').trim() || undefined,
     })
   );
 }

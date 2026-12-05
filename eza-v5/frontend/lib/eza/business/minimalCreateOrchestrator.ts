@@ -123,7 +123,6 @@ export function buildObservationGate(
   const continueWithoutAllowed = opts.continueWithoutAllowed !== false;
   const missing = views.filter(observationNeedsCreatorDecision);
   if (!missing.length) return null;
-  const names = missing.map((v) => v.assetId.slice(0, 8)).join(', ');
   const parts = missing.map((v) => {
     if (v.status === 'unavailable') {
       return v.reason === 'observations_disabled'
@@ -131,14 +130,17 @@ export function buildObservationGate(
         : 'Görsel özeti şu an kullanılamıyor.';
     }
     if (v.status === 'timeout') return 'Analiz süresi doldu.';
-    if (v.status === 'failed') return v.errorCode || 'Analiz başarısız.';
+    if (v.status === 'failed') {
+      // Never surface raw analyzer/error codes to creators.
+      return 'Analiz başarısız.';
+    }
     return 'Analiz tamamlanamadı.';
   });
   const unique = Array.from(new Set(parts));
   return {
     missing,
     message: continueWithoutAllowed
-      ? `${unique.join(' ')} Ekler yok sayılamaz (${names}). Yeniden dene veya analizi atlayarak devam et.`
+      ? `${unique.join(' ')} Ekler yok sayılmaz. Yeniden dene veya analizi atlayarak devam et.`
       : unique.join(' '),
   };
 }
@@ -217,14 +219,34 @@ export function buildProposeTopicHint(creatorPrompt: string): string {
   return creatorPrompt.trim().slice(0, 500);
 }
 
+/**
+ * Knowledge Pool picks only (published + public_allowed).
+ * Never include auto-prepared private simple sources — those fail prepare's
+ * existingKnowledgeVersionIds gate with knowledge_source_not_ready.
+ */
 export function collectPrepareKnowledgeIds(
   attachments: ComposerAttachment[],
-  extraIds: string[] = [],
+  extraPoolIds: string[] = [],
 ): string[] {
   const fromAtt = attachments
     .filter((a) => a.kind === 'knowledge' && a.knowledgeVersionId)
     .map((a) => String(a.knowledgeVersionId));
-  return Array.from(new Set([...fromAtt, ...extraIds].filter(Boolean)));
+  return Array.from(new Set([...fromAtt, ...extraPoolIds].filter(Boolean)));
+}
+
+/** Fingerprint for text/PDF-less prepare idempotency (prompt + pool + brand assets). */
+export function buildPrepareTextFingerprint(input: {
+  creatorText: string;
+  title?: string | null;
+  poolKnowledgeIds?: string[];
+  brandAssetIds?: string[];
+}): string {
+  return [
+    (input.creatorText || '').trim(),
+    (input.title || '').trim(),
+    (input.poolKnowledgeIds || []).map((id) => id.toLowerCase()).sort().join(','),
+    (input.brandAssetIds || []).map((id) => id.toLowerCase()).sort().join(','),
+  ].join('|');
 }
 
 export function collectBrandAssetIds(attachments: ComposerAttachment[]): string[] {

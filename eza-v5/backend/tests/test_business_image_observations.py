@@ -38,6 +38,12 @@ from backend.worker.media_observe import serve
 
 _BACKEND = Path(__file__).resolve().parents[1]
 _SUMMARY = "Zeytin dalı ve taş duvar görünüyor."
+
+
+@pytest.fixture(autouse=True)
+def _observation_allow_all_for_legacy_tests(monkeypatch):
+    monkeypatch.setenv("BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ALLOW_ALL", "true")
+
 _TAGS = ["zeytin dalı", "taş duvar"]
 
 

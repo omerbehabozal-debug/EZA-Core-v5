@@ -4021,7 +4021,8 @@ video.biz-asset-preview,
 }
 
 .biz-conv-create-layout--minimal {
-  max-width: 720px;
+  max-width: 780px;
+  width: min(100%, 780px);
   margin: 0 auto;
 }
 

@@ -161,7 +161,8 @@ class Settings(BaseSettings):
     # EZA Mirror — scene image provider (mock | openai | replicate | stability)
     EZA_MIRROR_IMAGE_PROVIDER: str = "mock"
     EZA_MIRROR_MOCK_SCENE_URL: Optional[str] = None
-    EZA_MIRROR_OPENAI_IMAGE_MODEL: str = "gpt-image-1"
+    # gpt-image-1 shut down 2026-10-23; keep aligned with business Cover AI.
+    EZA_MIRROR_OPENAI_IMAGE_MODEL: str = "gpt-image-2.5-sunburst"
     # Canonical master: square 1024x1024 (crop-safe across devices). Override via env.
     EZA_MIRROR_IMAGE_SIZE: str = "1024x1024"
     EZA_MIRROR_PUBLIC_BASE_URL: Optional[str] = None  # e.g. https://standalone.ezacore.ai — shareUrl /m/{slug}

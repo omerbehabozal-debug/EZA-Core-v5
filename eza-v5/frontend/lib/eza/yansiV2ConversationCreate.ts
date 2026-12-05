@@ -373,7 +373,8 @@ export function conversationErrorMessage(error: { code?: string; message?: strin
     foreign_tenant_asset: 'Başka Business medyası kullanılamaz.',
     foreign_tenant_knowledge: 'Başka Business bilgi kaydı bağlanamaz.',
     asset_not_published: 'Medya yayımlanmış ve kamuya açık olmalıdır.',
-    knowledge_source_not_ready: 'Bağlanan bilgi kaydı yayımlanmış olmalıdır.',
+    knowledge_source_not_ready:
+      'Seçilen bilgi havuzu kaydı yayımlanmış olmalıdır. Otomatik hazırlanan kaynaklar için yeniden deneyin.',
     slug_taken: 'Bu slug kullanımda.',
     invalid_title: 'Başlık geçersiz.',
     invalid_transition: 'Bu durum geçişi izinli değil.',

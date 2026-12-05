@@ -255,7 +255,12 @@ export default function MinimalYansiComposer({
         </div>
       </div>
 
-      {progress && progress.phase !== 'idle' && progress.phase !== 'review' ? (
+      {/* Progress status — skip when a dedicated error/gate surface owns the message. */}
+      {progress &&
+      progress.phase !== 'idle' &&
+      progress.phase !== 'review' &&
+      progress.phase !== 'error' &&
+      !(progress.phase === 'observation_gate' && observationGate) ? (
         <div className="biz-composer-progress" role="status" data-testid="biz-composer-progress">
           <p className="biz-composer-progress-label">{progress.label}</p>
           {progress.detail ? <p className="biz-card-meta">{progress.detail}</p> : null}
@@ -310,7 +315,7 @@ export default function MinimalYansiComposer({
         </div>
       ) : null}
 
-      {error ? (
+      {error && !observationGate ? (
         <p className="biz-error" role="alert" data-testid="biz-conv-error">
           {error}
         </p>

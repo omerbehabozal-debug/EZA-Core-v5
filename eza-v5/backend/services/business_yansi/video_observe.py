@@ -372,6 +372,7 @@ async def analyze_video_claim(db, held, *, completer=None, materialize=None, ext
     handle = tempfile.NamedTemporaryFile(prefix="bilign-video-", suffix=".bin", delete=False)
     path = handle.name
     handle.close()
+    paid = completer is None
     call = completer or default_completer
     grab = extract or extract_frames
     copy = materialize
@@ -385,6 +386,7 @@ async def analyze_video_claim(db, held, *, completer=None, materialize=None, ext
             finally:
                 await store.aclose()
 
+    reservation = None
     try:
         try:
             await copy(business_id, locator, path, size)
@@ -400,12 +402,36 @@ async def analyze_video_claim(db, held, *, completer=None, materialize=None, ext
                 raise ObservationFailure("observation_frames_unavailable", retryable=True)
             if not transaction_idle(db):
                 raise ObservationFailure("observation_analysis_failed", retryable=True)
-            payload = await call(video_request(produced, vision_model() or "unconfigured"))
+            if paid:
+                from backend.services.business_yansi.observation_budget import (
+                    ObservationBudgetError,
+                    reserve_observation,
+                    settle_observation,
+                )
+
+                try:
+                    reservation = await reserve_observation(business_id, kind="video")
+                except ObservationBudgetError as exc:
+                    raise ObservationFailure(exc.code, retryable=False) from exc
+            try:
+                payload = await call(video_request(produced, vision_model() or "unconfigured"))
+            except Exception:
+                if reservation is not None:
+                    from backend.services.business_yansi.observation_budget import settle_observation
+
+                    await settle_observation(reservation, outcome="uncertain")
+                    reservation = None
+                raise
             if not transaction_idle(db):
                 raise ObservationFailure("observation_analysis_failed", retryable=True)
             parsed = parse_video_observation(_content(payload), stamps)
             actual = digest_path(path)
         except ObservationFailure as exc:
+            if reservation is not None:
+                from backend.services.business_yansi.observation_budget import settle_observation
+
+                await settle_observation(reservation, outcome="uncertain")
+                reservation = None
             if exc.code == "observation_source_stale":
                 async def stale():
                     fresh = await current_asset(db, asset_id, business_id)
@@ -416,9 +442,24 @@ async def analyze_video_claim(db, held, *, completer=None, materialize=None, ext
             await _fail(db, held, exc.code, retryable=exc.retryable)
             return None
         except Exception:
+            if reservation is not None:
+                from backend.services.business_yansi.observation_budget import settle_observation
+
+                await settle_observation(reservation, outcome="uncertain")
+                reservation = None
             await _fail(db, held, "observation_analysis_failed", retryable=True)
             return None
         provider_model, prompt_tokens, completion_tokens = _usage(payload)
+        if reservation is not None:
+            from backend.services.business_yansi.observation_budget import settle_observation
+
+            await settle_observation(
+                reservation,
+                outcome="settled",
+                input_tokens=prompt_tokens,
+                output_tokens=completion_tokens,
+            )
+            reservation = None
 
         async def write():
             fresh = await current_asset(db, asset_id, business_id)

@@ -247,8 +247,26 @@ async def analyze_image_claim(db, held, *, completer=None, reader=None):
     asset_id = job.asset_id
     await db.commit()
     read = reader or read_stored_image
+    paid = completer is None
     call = completer or default_completer
     model = vision_model() or "unconfigured"
+    reservation = None
+    actual = None
+
+    def _raw_digest() -> str | None:
+        """Digest disk bytes even when CAS verification refuses the object."""
+        try:
+            from backend.services.business_yansi.brand_asset_library import asset_root
+            from backend.services.business_yansi.service import uid as as_uid
+
+            name = locator.rsplit("/", 1)[-1]
+            target = asset_root() / str(as_uid(business_id)) / name
+            if not target.is_file():
+                return None
+            return digest_bytes(target.read_bytes())
+        except Exception:
+            return None
+
     try:
         data, _mime = read(business_id, locator)
         actual = digest_bytes(data)
@@ -257,14 +275,41 @@ async def analyze_image_claim(db, held, *, completer=None, reader=None):
         prepared, mime = resize_for_vision(data)
         if not transaction_idle(db):
             raise ObservationFailure("observation_analysis_failed", retryable=True)
-        payload = await call(vision_request(prepared, mime, model))
+        if paid:
+            from backend.services.business_yansi.observation_budget import (
+                ObservationBudgetError,
+                reserve_observation,
+                settle_observation,
+            )
+
+            try:
+                reservation = await reserve_observation(business_id, kind="image")
+            except ObservationBudgetError as exc:
+                raise ObservationFailure(exc.code, retryable=False) from exc
+        try:
+            payload = await call(vision_request(prepared, mime, model))
+        except Exception:
+            if reservation is not None:
+                from backend.services.business_yansi.observation_budget import settle_observation
+
+                await settle_observation(reservation, outcome="uncertain")
+                reservation = None
+            raise
         if not transaction_idle(db):
             raise ObservationFailure("observation_analysis_failed", retryable=True)
         parsed = parse_visual_observation(_content(payload))
         again, _mime = read(business_id, locator)
         actual = digest_bytes(again)
     except ObservationFailure as exc:
+        if reservation is not None:
+            from backend.services.business_yansi.observation_budget import settle_observation
+
+            await settle_observation(reservation, outcome="uncertain")
+            reservation = None
         if exc.code == "observation_source_stale":
+            if actual is None:
+                actual = _raw_digest()
+
             async def stale():
                 fresh = await current_asset(db, asset_id, business_id)
                 return await note_changed_source(db, held, fresh, created_by, actual)
@@ -274,14 +319,47 @@ async def analyze_image_claim(db, held, *, completer=None, reader=None):
         await _fail(db, held, exc.code, retryable=exc.retryable)
         return None
     except HTTPException as exc:
+        if reservation is not None:
+            from backend.services.business_yansi.observation_budget import settle_observation
+
+            await settle_observation(reservation, outcome="release")
+            reservation = None
         detail = exc.detail if isinstance(exc.detail, dict) else {}
-        code = "observation_source_missing" if detail.get("code") == "asset_file_unavailable" else "observation_image_rejected"
-        await _fail(db, held, code, retryable=False)
+        code_detail = detail.get("code")
+        if code_detail == "asset_file_unavailable":
+            await _fail(db, held, "observation_source_missing", retryable=False)
+            return None
+        if code_detail == "asset_file_corrupt":
+            # Content-addressed locator no longer matches disk bytes.
+            actual = _raw_digest()
+
+            async def stale_corrupt():
+                fresh = await current_asset(db, asset_id, business_id)
+                return await note_changed_source(db, held, fresh, created_by, actual)
+
+            await finish_authorized(db, held, business_id, created_by, stale_corrupt)
+            return None
+        await _fail(db, held, "observation_image_rejected", retryable=False)
         return None
     except Exception:
+        if reservation is not None:
+            from backend.services.business_yansi.observation_budget import settle_observation
+
+            await settle_observation(reservation, outcome="uncertain")
+            reservation = None
         await _fail(db, held, "observation_analysis_failed", retryable=True)
         return None
     provider_model, prompt_tokens, completion_tokens = _usage(payload)
+    if reservation is not None:
+        from backend.services.business_yansi.observation_budget import settle_observation
+
+        await settle_observation(
+            reservation,
+            outcome="settled",
+            input_tokens=prompt_tokens,
+            output_tokens=completion_tokens,
+        )
+        reservation = None
 
     async def write():
         fresh = await current_asset(db, asset_id, business_id)

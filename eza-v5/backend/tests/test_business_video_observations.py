@@ -38,6 +38,11 @@ from backend.worker.media_observe import serve
 _SUMMARY = "Zeytin dalı rüzgarda hareket ediyor."
 
 
+@pytest.fixture(autouse=True)
+def _observation_allow_all_for_legacy_tests(monkeypatch):
+    monkeypatch.setenv("BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ALLOW_ALL", "true")
+
+
 def _jpeg() -> bytes:
     image = Image.new("RGB", (40, 20), (20, 90, 40))
     out = io.BytesIO()

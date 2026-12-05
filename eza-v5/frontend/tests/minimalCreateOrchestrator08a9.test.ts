@@ -1,11 +1,13 @@
 /**
- * 08A.9 — minimal composer orchestration helpers (mocked, no paid AI).
+ * 08A.9 / 08A.9.1 — minimal composer orchestration helpers (mocked, no paid AI).
  */
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildObservationGate,
+  buildPrepareTextFingerprint,
   buildProposeTopicHint,
   collectBrandAssetIds,
+  collectPrepareKnowledgeIds,
   mediaAttachmentsRequiringObservation,
   progressForPhase,
   waitForRequiredObservations,
@@ -32,6 +34,23 @@ describe('minimalCreateOrchestrator 08A.9', () => {
     expect(collectBrandAssetIds(attachments)).toEqual(['img-1', 'lib-1']);
   });
 
+  it('08A.9.1 collectPrepareKnowledgeIds is Knowledge Pool picks only (never linked private pins)', () => {
+    const attachments: ComposerAttachment[] = [
+      { localId: '1', kind: 'knowledge', label: 'pool', knowledgeVersionId: 'pool-1' },
+      { localId: '2', kind: 'image', label: 'img', uploadedAssetId: 'img-1' },
+    ];
+    expect(collectPrepareKnowledgeIds(attachments)).toEqual(['pool-1']);
+    // Passing auto-prepared private ids as "extra" is only for explicit pool extras —
+    // callers must not feed linkedKnowledgeIds here.
+    expect(collectPrepareKnowledgeIds(attachments, ['pool-2'])).toEqual(['pool-1', 'pool-2']);
+    expect(buildPrepareTextFingerprint({
+      creatorText: 'merak',
+      title: '',
+      poolKnowledgeIds: ['pool-1'],
+      brandAssetIds: ['img-1'],
+    })).toContain('merak');
+  });
+
   it('gates when observation fails/unavailable and never silently ignores', () => {
     const views: ObservationView[] = [
       { assetId: 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', status: 'ready', summary: 'ok' },
@@ -45,6 +64,8 @@ describe('minimalCreateOrchestrator 08A.9', () => {
     expect(gate).not.toBeNull();
     expect(gate?.missing).toHaveLength(1);
     expect(gate?.message).toMatch(/yeniden dene|devam/i);
+    expect(gate?.message).not.toMatch(/bbbbbbbb/i);
+    expect(gate?.message).not.toMatch(/observations_disabled/i);
   });
 
   it('waits until ready within bounds and maps timeout honestly', async () => {

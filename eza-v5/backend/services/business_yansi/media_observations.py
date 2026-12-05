@@ -21,15 +21,70 @@ PROFILE = "visual-v1"
 DEADLINE_SECONDS = 60
 _CLAIM_PREFIX = "o"
 _FLAG = "BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ENABLED"
+_ALLOWLIST = "BILIGN_BUSINESS_MEDIA_OBSERVATIONS_BUSINESS_IDS"
+_ALLOW_ALL = "BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ALLOW_ALL"
 _PROFILE_FLAG = "BILIGN_BUSINESS_OBSERVATION_PROFILE"
 _MODEL_FLAG = "BILIGN_BUSINESS_VISION_MODEL"
 _CONCURRENCY_FLAG = "BILIGN_BUSINESS_VISION_CONCURRENCY"
+_INPROCESS = "BILIGN_BUSINESS_MEDIA_OBSERVE_INPROCESS"
 _HEX = frozenset("0123456789abcdef")
 _PROFILE_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.")
 
 
 def enabled() -> bool:
     return os.getenv(_FLAG, "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def observation_business_ids() -> frozenset[str]:
+    """Explicit tenant allowlist. Empty means no tenant unless ALLOW_ALL is set."""
+    raw = (os.getenv(_ALLOWLIST) or "").strip()
+    if not raw:
+        return frozenset()
+    values: set[str] = set()
+    for item in raw.split(","):
+        token = item.strip()
+        if not token:
+            continue
+        try:
+            values.add(str(uuid.UUID(token)).lower())
+        except ValueError:
+            # Invalid token fails closed for that entry only.
+            continue
+    return frozenset(values)
+
+
+def allow_all_businesses() -> bool:
+    """Explicit opt-in for every Business tenant. Production must not set this."""
+    return os.getenv(_ALLOW_ALL, "false").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def business_allowed(business_id) -> bool:
+    """True only for allowlisted tenants, or when ALLOW_ALL is explicitly on."""
+    if allow_all_businesses():
+        return True
+    allow = observation_business_ids()
+    if not allow:
+        return False
+    try:
+        return str(uid(business_id)).lower() in allow
+    except Exception:
+        return False
+
+
+def enabled_for_business(business_id) -> bool:
+    """Global flag plus BiligN-style tenant allowlist (fail closed without list)."""
+    return enabled() and business_allowed(business_id)
+
+
+def inprocess_worker_enabled() -> bool:
+    """Embed media_observe inside the API process (Railway uvicorn) when set/defaulted."""
+    raw = (os.getenv(_INPROCESS) or "").strip().lower()
+    if raw in {"0", "false", "no", "off"}:
+        return False
+    if raw in {"1", "true", "yes", "on"}:
+        return True
+    # Default on whenever the feature flag is on so a single Railway service can analyze.
+    return enabled()
 
 
 def active_profile() -> str:
@@ -90,7 +145,7 @@ async def ensure_observation(db, asset, user_id, *, content_sha256=None, profile
     not a second job. HTTPS locators are ignored. A missing table rolls back
     only this savepoint.
     """
-    if not enabled():
+    if not enabled_for_business(getattr(asset, "business_id", None)):
         return None
     kind = getattr(asset, "asset_type", None)
     if kind not in {"image", "video"}:
@@ -391,6 +446,7 @@ async def claim_next_visual(db, *, now=None):
 
 
 async def _claim(db, *, now, kinds=None):
+    """Claim one queued job for an allowlisted tenant. Non-allowlisted rows fail closed."""
     query = select(Observation).where(
         Observation.status == "queued",
         Observation.attempts < Observation.max_attempts,
@@ -404,20 +460,44 @@ async def _claim(db, *, now, kinds=None):
             Asset.locator_kind == "storage",
             Asset.source_asset_id.is_(None),
         )
-    candidate = await db.scalar(query.order_by(Observation.created_at, Observation.id).limit(1))
-    if candidate is None:
-        return None
-    token = _CLAIM_PREFIX + uuid.uuid4().hex
-    deadline = (now or datetime.now(timezone.utc)) + timedelta(seconds=DEADLINE_SECONDS)
-    result = await db.execute(
-        update(Observation)
-        .where(Observation.id == candidate.id, Observation.status == "queued", Observation.attempts < Observation.max_attempts)
-        .values(status="running", attempts=Observation.attempts + 1, claim_token=token, deadline_at=deadline, error_code=None)
-    )
-    if result.rowcount != 1:
-        return None
-    await db.refresh(candidate)
-    return candidate
+    # Peek a small window so a blocked tenant cannot stall the whole queue.
+    candidates = list((await db.scalars(query.order_by(Observation.created_at, Observation.id).limit(8))).all())
+    for candidate in candidates:
+        if not business_allowed(candidate.business_id):
+            await db.execute(
+                update(Observation)
+                .where(Observation.id == candidate.id, Observation.status == "queued")
+                .values(
+                    status="failed",
+                    error_code="observation_tenant_not_allowed",
+                    claim_token=None,
+                    deadline_at=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            continue
+        token = _CLAIM_PREFIX + uuid.uuid4().hex
+        deadline = (now or datetime.now(timezone.utc)) + timedelta(seconds=DEADLINE_SECONDS)
+        result = await db.execute(
+            update(Observation)
+            .where(
+                Observation.id == candidate.id,
+                Observation.status == "queued",
+                Observation.attempts < Observation.max_attempts,
+            )
+            .values(
+                status="running",
+                attempts=Observation.attempts + 1,
+                claim_token=token,
+                deadline_at=deadline,
+                error_code=None,
+            )
+        )
+        if result.rowcount != 1:
+            continue
+        await db.refresh(candidate)
+        return candidate
+    return None
 
 
 async def retain_claim(db, job):

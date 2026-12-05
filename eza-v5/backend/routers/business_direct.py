@@ -46,6 +46,7 @@ class PrepareSourcesBody(BaseModel):
     title: Optional[str] = Field(default=None, max_length=200)
     existingKnowledgeVersionIds: list[uuid.UUID] = Field(default_factory=list)
     brandAssetIds: list[uuid.UUID] = Field(default_factory=list)
+    idempotencyKey: Optional[str] = Field(default=None, min_length=8, max_length=128)
     allowFixture: bool = False
 
 
@@ -152,6 +153,7 @@ async def prepare_sources(
         existing_knowledge_version_ids=[str(x) for x in body.existingKnowledgeVersionIds],
         brand_asset_ids=[str(x) for x in body.brandAssetIds],
         allow_fixture=resolve_allow_fixture(bool(body.allowFixture)),
+        operation_id=body.idempotencyKey,
     )
 
 

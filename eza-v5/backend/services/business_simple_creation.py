@@ -265,12 +265,23 @@ async def prepare_business_sources(
     prepared: list[dict[str, Any]] = []
     knowledge_pins: list[dict[str, Any]] = []
 
-    # Optional existing Knowledge Pool versions (not mandatory).
+    # Optional existing versions (not mandatory).
+    # Knowledge Pool picks require published + public_allowed.
+    # Already-prepared Business private simple/observation sources are published
+    # with publicAllowed=false by design — accept those without forcing manual
+    # pool publication (authorization remains tenant-owned + published).
     for raw_id in existing_knowledge_version_ids or []:
         row = await db.get(Knowledge, uid(raw_id))
         if row is None or row.business_id != uid(business_id):
             fail("knowledge_source_not_found", 404)
-        if (row.status or "").lower() != "published" or not row.public_allowed:
+        if (row.status or "").lower() != "published":
+            fail("knowledge_source_not_ready", 409)
+        category = (row.category or "").strip()
+        is_private_simple = category in {
+            CREATOR_SOURCE_CATEGORY,
+            OBSERVATION_SOURCE_CATEGORY,
+        }
+        if not is_private_simple and not row.public_allowed:
             fail("knowledge_source_not_ready", 409)
         knowledge_pins.append(
             {
@@ -280,12 +291,14 @@ async def prepare_business_sources(
         )
         prepared.append(
             {
-                "kind": "existing_knowledge",
+                "kind": "existing_knowledge" if not is_private_simple else "private_simple_reuse",
                 "knowledgeVersionId": str(row.id).lower(),
                 "revision": int(row.revision),
                 "sourceUsageAllowed": True,
                 "sourceViewingAllowed": False,
                 "publicOriginalExposed": False,
+                "publicAllowed": bool(row.public_allowed),
+                "category": category or None,
             }
         )
 
@@ -600,7 +613,8 @@ async def media_observation_status(
             "analyzerReady": observe.analyzer_ready(),
             "fullVideoUnderstood": False,
         }
-    if not observe.enabled():
+    tenant_on = observe.enabled_for_business(business_id)
+    if not tenant_on:
         return {
             "assetId": str(asset.id).lower(),
             "assetType": asset.asset_type,

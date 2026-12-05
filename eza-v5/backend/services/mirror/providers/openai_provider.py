@@ -74,7 +74,9 @@ class OpenAIMirrorImageProvider(MirrorImageProvider):
     ) -> None:
         settings = get_settings()
         self._api_key = (api_key if api_key is not None else settings.OPENAI_API_KEY or "").strip()
-        self._model = (model or settings.EZA_MIRROR_OPENAI_IMAGE_MODEL or "gpt-image-1").strip()
+        self._model = (
+            model or settings.EZA_MIRROR_OPENAI_IMAGE_MODEL or "gpt-image-2.5-sunburst"
+        ).strip()
         self._size = _normalize_size(
             size or settings.EZA_MIRROR_IMAGE_SIZE or MIRROR_CANONICAL_IMAGE_SIZE
         )
@@ -113,12 +115,15 @@ class OpenAIMirrorImageProvider(MirrorImageProvider):
                     dict(response.headers),
                 )
                 logger.warning(
-                    "mirror_openai_images_failed seed=%s status=%s code=%s type=%s request_id=%s",
+                    "mirror_openai_images_failed seed=%s status=%s code=%s type=%s "
+                    "param=%s request_id=%s msg=%s",
                     seed,
                     diagnostic.get("httpStatus"),
                     diagnostic.get("errorCode"),
                     diagnostic.get("errorType"),
+                    diagnostic.get("errorParam"),
                     diagnostic.get("requestId"),
+                    (diagnostic.get("errorMessage") or "")[:240],
                 )
                 try:
                     from backend.observability.ops_events import emit_ops_event

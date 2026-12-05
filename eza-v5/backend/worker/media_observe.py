@@ -4,8 +4,11 @@ Run from the eza-v5 tree:
 
     python -m backend.worker.media_observe
 
-The process claims nothing unless the feature flag and a vision model are set.
-It does not call main() from tests.
+Production may also embed this loop inside the API lifespan when
+BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ENABLED is on (see main.py). Claims nothing
+unless the feature flag, tenant allowlist, vision model, and credentials are
+ready. USD budget is enforced on the paid analyzer path. It does not call
+main() from tests.
 """
 import asyncio
 import logging

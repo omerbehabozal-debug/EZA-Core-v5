@@ -38,6 +38,12 @@ _PNG = (
 _BACKEND = Path(__file__).resolve().parents[1]
 
 
+@pytest.fixture(autouse=True)
+def _observation_allow_all_for_legacy_tests(monkeypatch):
+    """Legacy suites enable the global flag without a BiligN allowlist."""
+    monkeypatch.setenv("BILIGN_BUSINESS_MEDIA_OBSERVATIONS_ALLOW_ALL", "true")
+
+
 def _sha(label: str) -> str:
     return (label * 64)[:64]
 

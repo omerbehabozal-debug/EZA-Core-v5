@@ -333,11 +333,11 @@ def test_gpt_image_payload_pins_explicit_medium_quality():
 
     provider = OpenAIMirrorImageProvider(
         api_key="sk-test",
-        model="gpt-image-1",
+        model="gpt-image-2.5-sunburst",
         size="1024x1024",
     )
     payload = provider._build_payload("scene prompt")
-    assert payload["model"] == "gpt-image-1"
+    assert payload["model"] == "gpt-image-2.5-sunburst"
     assert payload["size"] == "1024x1024"
     assert payload["n"] == 1
     assert payload["quality"] == "medium"
@@ -345,6 +345,15 @@ def test_gpt_image_payload_pins_explicit_medium_quality():
     assert payload["quality"] != "auto"
     assert payload["quality"] != "high"
     assert "response_format" not in payload
+
+
+def test_default_mirror_openai_image_model_is_live_gpt_image():
+    """gpt-image-1 shut down 2026-10-23; default must stay on a live Images model."""
+    from backend.config import Settings
+
+    assert Settings().EZA_MIRROR_OPENAI_IMAGE_MODEL == "gpt-image-2.5-sunburst"
+    provider = OpenAIMirrorImageProvider(api_key="sk-test")
+    assert provider._model == "gpt-image-2.5-sunburst"
 
 
 def test_dalle_payload_does_not_send_gpt_image_quality():

@@ -135,10 +135,61 @@ async def lifespan(app: FastAPI):
             e,
         )
 
+    # Optional in-process media observation worker (Railway API process).
+    # Claims only when feature flag + vision model + credentials are ready.
+    observe_stop: asyncio.Event | None = None
+    observe_task: asyncio.Task | None = None
+    try:
+        from backend.services.business_yansi.image_observe import credentials_ready
+        from backend.services.business_yansi.media_observations import (
+            analyzer_ready,
+            enabled,
+            inprocess_worker_enabled,
+        )
+        from backend.worker.media_observe import serve as media_observe_serve
+
+        if inprocess_worker_enabled() and enabled() and analyzer_ready() and credentials_ready():
+            from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+            observe_stop = asyncio.Event()
+            db_url = get_settings().DATABASE_URL
+            observe_engine = create_async_engine(db_url)
+            observe_factory = async_sessionmaker(observe_engine, expire_on_commit=False)
+
+            async def _run_media_observe() -> None:
+                try:
+                    await media_observe_serve(observe_factory, stop=observe_stop)
+                except Exception:
+                    logging.exception("media_observe_inprocess_crashed")
+                finally:
+                    await observe_engine.dispose()
+
+            observe_task = asyncio.create_task(_run_media_observe(), name="media_observe")
+            logging.info("media_observe_inprocess_started")
+        else:
+            logging.info(
+                "media_observe_inprocess_skipped enabled=%s inprocess=%s analyzer=%s",
+                enabled(),
+                inprocess_worker_enabled(),
+                analyzer_ready(),
+            )
+    except Exception as e:
+        logging.warning("media_observe_inprocess_init_failed: %s", e)
+
     yield
-    
+
     # Shutdown
-    # Cleanup if needed
+    if observe_stop is not None:
+        observe_stop.set()
+    if observe_task is not None:
+        try:
+            await asyncio.wait_for(observe_task, timeout=5.0)
+        except Exception:
+            observe_task.cancel()
+            try:
+                await observe_task
+            except Exception:
+                pass
 
 
 settings = get_settings()
