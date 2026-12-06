@@ -332,13 +332,14 @@ async def test_http_proposal_and_apply(ready, monkeypatch):
         assert await s.db.scalar(select(func.count(BusinessYansiDraft.id))) == 0
 
 
-def test_proposal_prompt_v12_quality_guidance_and_cover_optionality():
+def test_proposal_prompt_v13_quality_guidance_and_cover_optionality():
     text = v2ai.prompt(
         {"p1": {"text": "The kiln is heated with wood each morning.", "versionId": "v1"}},
         "wood kiln care",
         {"a1": {"sourceVersionIds": ["v1"], "kind": "image", "coverSuitable": True}},
+        identity={"experienceType": "knowledge", "contentNature": "real"},
     )
-    assert v2ai.PROMPT_VERSION == "yansi-v2-ai-proposal-v1.2"
+    assert v2ai.PROMPT_VERSION == "yansi-v2-ai-proposal-v1.3"
     assert "concrete curiosity hook" in text
     assert "Why choose us?" in text
     assert "never force" in text
@@ -349,6 +350,16 @@ def test_proposal_prompt_v12_quality_guidance_and_cover_optionality():
     assert "screenshots" in text
     assert "coverSuitable" in text
     assert "wood kiln care" in text
+    assert "do not invent brand-specific facts" in text.lower() or "Do not invent brand-specific facts" in text
+
+    fiction = v2ai.prompt(
+        {"p1": {"text": "An imagined coastal town elects a fox as harbour master.", "versionId": "v1"}},
+        "absurd comedy fiction",
+        None,
+        identity={"experienceType": "fun", "contentNature": "fiction"},
+    )
+    assert "imagined-world" in fiction or "imagined world" in fiction.lower()
+    assert "Make fiction visible once" in fiction
 
 
 def test_validate_proposal_skips_unsuitable_cover_and_dedupes_media():

@@ -18,6 +18,9 @@ class TopicsRequest(Strict):
     idempotencyKey: str = Field(min_length=8, max_length=128, pattern=r'^[a-zA-Z0-9_.:-]+$')
     sourceVersionIds: list[UUID] = Field(min_length=1, max_length=16)
     topicHint: str = Field(default='', max_length=500)
+    # Optional reuse of existing Yansı identity contracts (no parallel content system).
+    experienceType: Literal['knowledge', 'fun', 'story', 'discussion', 'life'] | None = None
+    contentNature: Literal['real', 'fiction', 'mixed'] | None = None
 
     @field_validator('sourceVersionIds')
     @classmethod

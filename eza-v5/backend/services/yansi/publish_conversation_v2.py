@@ -26,6 +26,11 @@ from backend.models.yansi_knowledge_bundle import YansiKnowledgeBundle, YansiKno
 from backend.models.yansi_v2_conversation_draft import YansiV2ConversationDraft
 from backend.services.mirror_network import yansi_v2_contract as pub
 from backend.services.mirror_network.slug import generate_mirror_slug
+from backend.services.mirror_network.yansi_content_identity import (
+    infer_content_identity_from_text,
+    merge_content_identity,
+    read_content_identity,
+)
 from backend.services.yansi import conversation_draft_v2 as drafts
 from backend.services.yansi import knowledge_bundle as kb
 from backend.services.yansi.public_projection import to_public_conversation_publication_dto
@@ -45,6 +50,39 @@ class ConversationPublishV2Error(ValueError):
 
 _MAX_BUNDLE_ITEMS = 64
 _MAX_NOTE_CHARS = 8000
+
+
+def _identity_from_draft_notes(notes: list[Any] | None) -> dict[str, str]:
+    for note in notes or []:
+        if not isinstance(note, str) or not note.startswith("contentIdentity:"):
+            continue
+        try:
+            payload = json.loads(note.split(":", 1)[1])
+        except (TypeError, ValueError, json.JSONDecodeError):
+            continue
+        found = read_content_identity(payload if isinstance(payload, dict) else {})
+        if found:
+            return found
+    return {}
+
+
+def resolve_publish_content_identity(
+    *,
+    draft: YansiV2ConversationDraft,
+    sealed_turns: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Reuse existing identity contracts; never invent a parallel content system."""
+    explicit = _identity_from_draft_notes(list(draft.knowledge_notes or []))
+    inferred = infer_content_identity_from_text(
+        str(draft.title or ""),
+        str(draft.summary or ""),
+        *[
+            f"{turn.get('question') or ''} {turn.get('answer') or ''}"
+            for turn in sealed_turns
+        ],
+        *[str(note) for note in (draft.knowledge_notes or []) if isinstance(note, str)],
+    )
+    return merge_content_identity(inferred, explicit)
 
 
 def _map_draft_error(exc: drafts.ConversationDraftV2Error) -> ConversationPublishV2Error:
@@ -819,6 +857,7 @@ async def publish_approved_conversation_v2(
     private["yansiV2Publish"] = "conversation_frozen"
     private["v2ConversationDraftId"] = str(draft.id).lower()
     node.private_payload = private
+    identity = resolve_publish_content_identity(draft=draft, sealed_turns=sealed_turns)
     node.public_payload = {
         **(node.public_payload if isinstance(node.public_payload, dict) else {}),
         "yansiV2": True,
@@ -827,6 +866,7 @@ async def publish_approved_conversation_v2(
         "publicationVersion": publication_version,
         "curiosityQuestion": sealed_turns[0]["question"],
         "turnCount": len(sealed_turns),
+        **identity,
     }
 
     try:

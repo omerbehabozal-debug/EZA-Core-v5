@@ -522,9 +522,11 @@ async def _flexible_without_package(
     """Flexible path when sealed retrieval yields no usable brand package."""
     from backend.services.yansi.flexible_answers import (
         classify_flexible_intent,
+        fiction_world_excerpts,
         flexible_result,
         generate_general_ai_segment,
         missing_brand_segment,
+        publication_allows_fiction_continuation,
     )
 
     intent = classify_flexible_intent(question)
@@ -532,8 +534,14 @@ async def _flexible_without_package(
     answer_calls = 0
     held = held_live_answer_reservation
     acc = budget_acc if budget_acc is not None else _new_budget_acc()
+    pub_payload = publication if isinstance(publication, dict) else None
+    fiction_ok = publication_allows_fiction_continuation(
+        context=context, public_payload=pub_payload,
+    )
+    # Commercial topic cues still fail closed — never invent real brand facts in fiction.
+    fiction_continue = fiction_ok and intent.get("topic") is None and provider is not None
 
-    if intent["intent"] == "brand_specific":
+    if intent["intent"] == "brand_specific" and not fiction_continue:
         segments.append(missing_brand_segment(intent.get("topic")))
         # Optional general context only when the question also invites it —
         # never to conceal missing brand facts as brand-approved answers.
@@ -607,6 +615,72 @@ async def _flexible_without_package(
                 "flexible_grounded": True,
                 "observations": observation_provenance_notes(context),
             },
+        )
+
+    if fiction_continue:
+        reserve, settle, BudgetError = await _flexible_budget_wrappers(
+            business_id=business_id,
+            budget_user_id=budget_user_id,
+            budget_ip_hash=budget_ip_hash,
+            held_reservation=held,
+            embedding_tokens=embedding_tokens
+            if isinstance(embedding_tokens, int)
+            else None,
+            budget_acc=acc,
+        )
+        held = None
+        try:
+            seg, err = await generate_general_ai_segment(
+                question=question,
+                provider=provider,
+                enforce_budget=enforce_live_answer_budget,
+                budget_reserve=reserve,
+                budget_settle=settle,
+                world_excerpts=fiction_world_excerpts(context=context),
+                fiction_mode=True,
+            )
+        except BudgetError as exc:
+            return _result(
+                exc.code,
+                reason=exc.code,
+                retrieval_mode=retrieval_mode,
+                publication=publication,
+                usage=_usage(embedding_calls, embedding_tokens, 0, None),
+            )
+        answer_calls = 1
+        if err and err.get("budget_code"):
+            return _result(
+                str(err["budget_code"]),
+                reason=str(err["budget_code"]),
+                retrieval_mode=retrieval_mode,
+                publication=publication,
+                usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            )
+        if seg:
+            return flexible_result(
+                status="answered",
+                segments=[seg],
+                reason="fiction_world",
+                publication=publication,
+                usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+                package_status=package_status,
+                retrieval_mode=retrieval_mode,
+                provenance={
+                    "ai_observations_are_verified_facts": False,
+                    "flexible_grounded": True,
+                    "fiction_world": True,
+                    "observations": observation_provenance_notes(context),
+                },
+            )
+        segments.append(missing_brand_segment(None))
+        return flexible_result(
+            status="answered",
+            segments=segments,
+            reason="fiction_world_unavailable",
+            publication=publication,
+            usage=_usage(embedding_calls, embedding_tokens, answer_calls, None),
+            package_status=package_status,
+            retrieval_mode=retrieval_mode,
         )
 
     # General knowledge question — no brand evidence required.
@@ -718,10 +792,12 @@ async def _finalize_flexible_with_package(
         brand_segment_from_strict_answer,
         classify_flexible_intent,
         competing_products_in_package,
+        fiction_world_excerpts,
         flexible_result,
         generate_general_ai_segment,
         lexical_brand_support_from_package,
         missing_brand_segment,
+        publication_allows_fiction_continuation,
     )
 
     intent = classify_flexible_intent(question)
@@ -732,6 +808,11 @@ async def _finalize_flexible_with_package(
         (produced.get("answer") or "").strip()
     ) and produced.get("answer") != NO_INFORMATION
     lexical_hit = None
+    pub_payload = publication if isinstance(publication, dict) else None
+    fiction_ok = publication_allows_fiction_continuation(
+        context=context, package=package, public_payload=pub_payload,
+    )
+    fiction_continue = fiction_ok and intent.get("topic") is None
 
     if brand_answered:
         segments.append(
@@ -796,19 +877,30 @@ async def _finalize_flexible_with_package(
                     publication=publication,
                     usage=_usage(embedding_calls, embedding_tokens, answer_calls, produced_usage),
                 )
-            segments.append(missing_brand_segment(intent.get("topic")))
+            if fiction_continue and provider is not None:
+                # Imagined-world ask without commercial brand cues — continue in-world.
+                pass
+            else:
+                segments.append(missing_brand_segment(intent.get("topic")))
 
     # Prefer a single provider execution where feasible. Mixed brand+general
     # may require a second general-only call; brand sources stay on brand segments.
     want_general = False
-    if intent["intent"] == "general" and not brand_answered:
+    want_fiction = False
+    if fiction_continue and not brand_answered and (
+        intent["intent"] == "general"
+        or intent.get("general_ok")
+        or (intent["intent"] == "brand_specific" and intent.get("topic") is None)
+    ):
+        want_fiction = True
+    elif intent["intent"] == "general" and not brand_answered:
         want_general = True
     elif intent.get("general_ok") and not brand_answered:
         want_general = True
     elif brand_answered and intent.get("general_ok"):
         want_general = True
 
-    if want_general and provider is not None:
+    if (want_fiction or want_general) and provider is not None:
         reserve, settle, BudgetError = await _flexible_budget_wrappers(
             business_id=business_id,
             budget_user_id=budget_user_id,
@@ -827,6 +919,10 @@ async def _finalize_flexible_with_package(
                 enforce_budget=enforce_live_answer_budget,
                 budget_reserve=reserve,
                 budget_settle=settle,
+                world_excerpts=fiction_world_excerpts(context=context, package=package)
+                if want_fiction
+                else None,
+                fiction_mode=want_fiction,
             )
         except BudgetError as exc:
             return _result(
@@ -861,7 +957,9 @@ async def _finalize_flexible_with_package(
         segments.append(missing_brand_segment(intent.get("topic")))
 
     reason = "brand_supported"
-    if any(s.get("kind") == "missing_brand" for s in segments) and not brand_answered:
+    if any(s.get("kind") == "fiction_world" for s in segments) and not brand_answered:
+        reason = "fiction_world"
+    elif any(s.get("kind") == "missing_brand" for s in segments) and not brand_answered:
         reason = "unsupported_brand_fact"
     elif any(s.get("kind") == "general_ai" for s in segments) and brand_answered:
         reason = "mixed"

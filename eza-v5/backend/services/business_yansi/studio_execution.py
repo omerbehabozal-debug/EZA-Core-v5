@@ -32,6 +32,12 @@ _REPAIR_INSTRUCTIONS = {
     'studio_question_too_short': 'Use at least three words in each question.',
     'studio_repeated_answer': 'Use eight distinct answer passages, with different text for each step.',
     'studio_duplicate_question': 'Write eight distinct questions; punctuation or casing alone is not a difference.',
+    'studio_curiosity_mismatch': 'Set curiosityQuestion to exactly the same string as turns[0].question.',
+    'studio_turn_order_invalid': 'Number turns with consecutive stepIndex values starting at 1 with no gaps.',
+    'public_content_review_required': (
+        'Remove emails, phone numbers, government IDs, and secrets from questions and answers. '
+        'Imagined places are fine for fiction; do not include real contact or credential data.'
+    ),
     'studio_insufficient_topics': 'Select distinct supported topics with different titles of at least two words.',
     'studio_insufficient_topic_sources': 'Support each topic with at least eight distinct eligible answer passages.',
     'studio_repeated_passage_id': _DISTINCT_TOPIC_PASSAGE_REPAIR,
@@ -80,7 +86,14 @@ def parse_output(result, finish, job, passages, topic, media):
         raise InvalidOutput('malformed_json') from None
     if job.kind == 'v2_prop':
         from backend.services.yansi import ai_conversation_proposal_v2 as v2ai
-        return v2ai.validate_proposal(value, passages, job.source_snapshot, media)
+        identity = v2ai.resolve_proposal_identity(
+            job.source_snapshot,
+            (job.request_payload or {}).get('topicHint', ''),
+            job.request_payload if isinstance(job.request_payload, dict) else None,
+        )
+        return v2ai.validate_proposal(
+            value, passages, job.source_snapshot, media, identity=identity,
+        )
     value = generation.unwrap(job.kind, value)
     if value is None:
         return None
@@ -178,7 +191,14 @@ async def prepare(db, job, limits):
                 {passages[key]['versionId'] for key in passages},
             )
             rates = configuration(job.model)
-            text = v2ai.prompt(passages, job.request_payload.get('topicHint', ''), media)
+            identity = v2ai.resolve_proposal_identity(
+                job.source_snapshot,
+                job.request_payload.get('topicHint', ''),
+                job.request_payload if isinstance(job.request_payload, dict) else None,
+            )
+            text = v2ai.prompt(
+                passages, job.request_payload.get('topicHint', ''), media, identity=identity,
+            )
             schema = v2ai.output_schema(passages, media)
             prompt_version = v2ai.PROMPT_VERSION
         else:
@@ -204,7 +224,14 @@ async def prepare(db, job, limits):
             media = {}
             if job.kind == 'v2_prop':
                 from backend.services.yansi import ai_conversation_proposal_v2 as v2ai
-                text = v2ai.prompt(passages, job.request_payload.get('topicHint', ''), None)
+                identity = v2ai.resolve_proposal_identity(
+                    job.source_snapshot,
+                    job.request_payload.get('topicHint', ''),
+                    job.request_payload if isinstance(job.request_payload, dict) else None,
+                )
+                text = v2ai.prompt(
+                    passages, job.request_payload.get('topicHint', ''), None, identity=identity,
+                )
                 schema = v2ai.output_schema(passages, None)
             else:
                 text = generation.prompt(job.kind, passages, job.request_payload.get('topicHint', ''), topic)
@@ -435,7 +462,8 @@ async def execute(db, job, *, router=None, limits=studio.Limits()):
                         if isinstance(value, int) and value >= 0:
                             safe_counts[key] = value
             else:
-                subreason = 'validation_rejected'
+                # Preserve the concrete validation code for ops (was lost as validation_rejected).
+                subreason = code if isinstance(code, str) and code else 'validation_rejected'
         except (ValueError, KeyError, TypeError):
             subreason = 'validation_rejected'
         except Exception:
