@@ -296,6 +296,73 @@ async def test_v2_confirm_requires_public_allowed(sample, monkeypatch, tmp_path)
 
 
 @pytest.mark.asyncio
+async def test_v2_confirm_binds_cover_with_private_simple_source(sample, monkeypatch, tmp_path):
+    """FINAL_UX creator pins are public_allowed=false — confirm must still bind cover."""
+    _image_prices(monkeypatch, tmp_path)
+    await _ensure_tables(sample.db)
+    knowledge = await svc.create_knowledge(
+        sample.db,
+        sample.business.id,
+        sample.owner.id,
+        {
+            "title": "Business source (creator)",
+            "content": "Absürt komedi creator metni için özel kaynak.",
+            "source": "business_simple:creator_text",
+            "category": "business_simple_source",
+            "publicAllowed": False,
+        },
+    )
+    assert knowledge.public_allowed is False
+    assert knowledge.category == "business_simple_source"
+    created = await drafts.create_conversation_draft_v2(
+        sample.db,
+        business_id=str(sample.business.id),
+        actor_user_id=str(sample.editor.id),
+        title="Mırmır kapak",
+        summary="Özel kaynaklı absürt komedi.",
+        turns=[
+            {
+                "stepIndex": 1,
+                "question": "Bir kedi nasıl başkan seçildi?",
+                "answer": "Halkın oylarıyla.",
+            }
+        ],
+        knowledge_sources=[
+            {
+                "knowledgeVersionId": str(knowledge.id),
+                "expectedRevision": int(knowledge.revision),
+            }
+        ],
+    )
+    row = await sample.db.get(YansiV2ConversationDraft, uuid.UUID(created["id"]))
+    snap = snapshot_v2(row, sample.business.id)
+    proposal = await suggest_image_cover_v2(
+        sample.db,
+        sample.business.id,
+        sample.editor.id,
+        created["id"],
+        "v2-cover-private-simple",
+        provider=BoundFakeImageProvider(snap, _png()),
+    )
+    result = await confirm_image_suggestion_v2(
+        sample.db,
+        sample.business.id,
+        sample.editor.id,
+        created["id"],
+        proposal.id,
+        public_allowed=True,
+        link_version_ids=[knowledge.id],
+        expected_revision=created["revision"],
+        bind_cover=True,
+    )
+    assert result["asset"].public_allowed is True
+    assert result["draft"]["coverAssetId"] == str(result["asset"].id).lower()
+    # Proposal result must record confirmedAssetId (production failure mode had none).
+    refreshed = await sample.db.get(BusinessCoverAiProposal, proposal.id)
+    assert refreshed.result_payload.get("confirmedAssetId") == str(result["asset"].id)
+
+
+@pytest.mark.asyncio
 async def test_v2_foreign_business_denied(sample, monkeypatch, tmp_path):
     _image_prices(monkeypatch, tmp_path)
     created, row, knowledge = await _v2_draft(sample)

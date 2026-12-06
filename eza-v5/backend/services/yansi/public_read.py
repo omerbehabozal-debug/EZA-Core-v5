@@ -36,11 +36,20 @@ class PublicReadError(ValueError):
 async def _resolve_v2_business_publisher(
     db,
     bundle: YansiKnowledgeBundle,
+    *,
+    sealed_publisher: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Reliable brand from sealed knowledge bundle — never invents BusinessPublication."""
+    """Reliable brand from sealed knowledge bundle — never invents BusinessPublication.
+
+    Prefer publish-time sealed displayName/logo when present so profile renames do
+    not rewrite historical public Yansı identity.
+    """
     from backend.models.business_yansi import BusinessProfile
     from backend.models.production import Organization
-    from backend.services.business_yansi.publication import enabled, publisher
+    from backend.services.business_yansi.publication import (
+        enabled,
+        public_publisher_view,
+    )
 
     if not enabled():
         return None
@@ -55,7 +64,7 @@ async def _resolve_v2_business_publisher(
         or organization.status != "active"
     ):
         return None
-    return publisher(profile)
+    return public_publisher_view(profile, sealed=sealed_publisher)
 
 
 def _uuid(value: Any, code: str = "publication_invalid_id") -> uuid.UUID:
@@ -352,7 +361,12 @@ async def read_public_v2_publication(
     except PublicProjectionError as exc:
         raise PublicReadError(exc.code) from exc
 
-    brand = await _resolve_v2_business_publisher(db, bundle)
+    payload = node.public_payload if isinstance(node.public_payload, dict) else {}
+    brand = await _resolve_v2_business_publisher(
+        db,
+        bundle,
+        sealed_publisher=payload.get("businessPublisher"),
+    )
     is_current = publication.publication_version == node.current_v2_publication_version
     title, summary = await _public_title_and_summary(
         db,

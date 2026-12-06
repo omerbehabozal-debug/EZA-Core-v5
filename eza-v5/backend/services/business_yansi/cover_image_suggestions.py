@@ -626,13 +626,22 @@ async def _validate_link_targets(db, business_id, version_ids, *, draft_source_i
 
 
 async def _assert_image_cover_selectable(db, business_id, asset, draft_source_ids) -> None:
-    """Reuse Draft cover-selection eligibility. Rollback is the caller's duty on failure."""
+    """Reuse Draft cover-selection eligibility. Rollback is the caller's duty on failure.
+
+    Cover AI confirm binds a *public* brand image onto draft pins that may be
+    private Business simple/observation sources (FINAL_UX). Publication later
+    authorizes the asset itself via assert_image_asset_publishable — not the
+    public_media_allowed knowledge gate. Use studio-generation eligibility so
+    private pin links still admit the freshly confirmed public cover asset.
+    """
     from backend.services.business_yansi.service import fail, uid
     from backend.services.business_yansi.studio_media import accept_cover_choice, eligible_for_versions
 
     if not draft_source_ids:
         fail("cover_ai_links_required", 422)
-    grouped = await eligible_for_versions(db, business_id, draft_source_ids)
+    grouped = await eligible_for_versions(
+        db, business_id, draft_source_ids, for_studio_generation=True
+    )
     pool = []
     seen = set()
     for source in draft_source_ids:

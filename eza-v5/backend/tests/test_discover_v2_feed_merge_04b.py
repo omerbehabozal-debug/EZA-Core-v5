@@ -178,6 +178,7 @@ def test_v2_image_content_kind_on_card():
 
 
 def test_coverless_and_unpublished_not_v2_eligible():
+    # 08A.10.3 — coverless stays publicly linkable but out of Discover.
     coverless = _v2_node("no-cover", scene=None)
     unpublished = _v2_node("draft", scene=MEDIA, published=False)
     assert is_v2_discover_eligible(coverless) is False
@@ -370,6 +371,7 @@ async def test_v1_sql_loader_still_excludes_v2_nodes():
 
 @pytest.mark.asyncio
 async def test_load_v2_helper_skips_private_media_paths():
+    # Private locator must never become the Discover scene URL; node is omitted.
     private_scene = "brand-assets/secret.png"
     node = _v2_node("leak", scene=private_scene)
     db = AsyncMock()

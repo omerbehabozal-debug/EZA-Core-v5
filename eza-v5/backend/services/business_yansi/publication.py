@@ -21,7 +21,46 @@ def enabled(): return os.getenv('BILIGN_BUSINESS_ENABLED','false').lower()=='tru
 def publisher(profile):
     return {'businessId':str(profile.id),'slug':profile.slug,'displayName':profile.name,'logoUrl':profile.logo_url,'verified':bool(profile.verified),'official':bool(profile.official)}
 
-async def public_publisher(db,slug,version):
+def parse_sealed_publisher(raw):
+    """Accept a publish-time businessPublisher snapshot; ignore malformed seals."""
+    if not isinstance(raw, dict):
+        return None
+    business_id = str(raw.get('businessId') or '').strip()
+    slug = str(raw.get('slug') or '').strip()
+    display_name = str(raw.get('displayName') or '').strip()
+    if not business_id or not slug or not display_name:
+        return None
+    logo = raw.get('logoUrl')
+    return {
+        'businessId': business_id,
+        'slug': slug,
+        'displayName': display_name,
+        'logoUrl': logo if isinstance(logo, str) or logo is None else None,
+        'verified': bool(raw.get('verified')),
+        'official': bool(raw.get('official')),
+    }
+
+def public_publisher_view(profile, sealed=None):
+    """Public brand card: sealed display identity + live availability/badge flags.
+
+    Rename of BusinessProfile.name must not rewrite historical Yansı cards when a
+    publish-time ``businessPublisher`` snapshot is present. verified/official stay
+    live so revoke-verified only drops the badge.
+    """
+    live = publisher(profile)
+    snap = parse_sealed_publisher(sealed)
+    if not snap:
+        return live
+    if snap['businessId'].lower() != live['businessId'].lower():
+        return live
+    return {
+        **live,
+        'slug': snap['slug'] or live['slug'],
+        'displayName': snap['displayName'],
+        'logoUrl': snap['logoUrl'] if 'logoUrl' in snap else live['logoUrl'],
+    }
+
+async def public_publisher(db,slug,version,sealed=None):
     if not enabled(): return None
     link=await db.get(BusinessPublication,(slug,int(version)))
     if not link: return None
@@ -31,7 +70,7 @@ async def public_publisher(db,slug,version):
     # Identity follows the brand even when verification is later revoked.
     # The verified flag only controls the public badge, not the publisher name.
     if not profile or profile.status!='active' or not organization or organization.status!='active': fail('business_unavailable',404)
-    return publisher(profile)
+    return public_publisher_view(profile, sealed=sealed)
 
 async def export_editorial_conversation(db,business_id,user_id,draft_id):
     await access(db,business_id,user_id,'editor')
@@ -182,6 +221,13 @@ async def publish_draft(db,business_id,user_id,draft_id,slug,revision):
                     )
                 )
                 node.visibility = "public"
+                # Seal brand display on the node so Discover/public read can prefer
+                # publish-time identity over a later BusinessProfile rename.
+                profile = await db.get(BusinessProfile, uid(business_id))
+                if profile is not None:
+                    payload = dict(node.public_payload) if isinstance(node.public_payload, dict) else {}
+                    payload['businessPublisher'] = publisher(profile)
+                    node.public_payload = payload
                 parked = park_dirty_draft_content(draft, snap)
                 draft.status = "published"
                 draft.revision = snap.revision + 1

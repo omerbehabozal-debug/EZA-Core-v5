@@ -661,8 +661,19 @@ async def get_public_frozen_journey_artifact(
         return None
     public = to_public_frozen_journey_artifact(internal)
     if public:
+        from sqlalchemy import select as _select
+
+        from backend.models.mirror_network import MirrorNetworkNode
         from backend.services.business_yansi.publication import public_publisher
-        brand = await public_publisher(db, slug, public['journeyVersion'])
+
+        # Prefer publish-time sealed brand on the live node when present.
+        node_row = await db.scalar(
+            _select(MirrorNetworkNode).where(MirrorNetworkNode.slug == slug)
+        )
+        sealed = None
+        if node_row is not None and isinstance(node_row.public_payload, dict):
+            sealed = node_row.public_payload.get('businessPublisher')
+        brand = await public_publisher(db, slug, public['journeyVersion'], sealed=sealed)
         if brand:
             public = {**public, 'businessPublisher': brand, 'authorUserId': brand['businessId']}
             from backend.services.business_yansi.studio_media import publication_media

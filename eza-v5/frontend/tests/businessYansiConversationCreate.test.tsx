@@ -181,9 +181,13 @@ describe('BusinessYansiConversationCreate', () => {
   });
 
   it('binds knowledge, saves draft, reviews, approves, publishes', async () => {
-    apiMocks.createYansiV2ConversationDraft.mockResolvedValue(draftDto());
+    apiMocks.createYansiV2ConversationDraft.mockResolvedValue(
+      draftDto({ coverAssetId: ASSET, coverAssetRevision: 3 }),
+    );
     apiMocks.transitionYansiV2ConversationDraft
-      .mockResolvedValueOnce(draftDto({ status: 'review', revision: 2 }))
+      .mockResolvedValueOnce(
+        draftDto({ status: 'review', revision: 2, coverAssetId: ASSET, coverAssetRevision: 3 }),
+      )
       .mockResolvedValueOnce(
         draftDto({
           status: 'approved',
@@ -191,6 +195,8 @@ describe('BusinessYansiConversationCreate', () => {
           approvedBy: 'owner',
           approvedRevision: 2,
           approvedContentDigest: 'a'.repeat(64),
+          coverAssetId: ASSET,
+          coverAssetRevision: 3,
         }),
       );
     apiMocks.publishYansiV2ConversationDraft.mockResolvedValue({
@@ -490,6 +496,7 @@ describe('BusinessYansiConversationCreate', () => {
     await waitFor(() =>
       expect(apiMocks.transitionYansiV2ConversationDraft.mock.calls.length).toBe(2),
     );
+    fireEvent.click(screen.getByTestId('biz-conv-coverless-ack'));
     fireEvent.click(screen.getByTestId('biz-conv-publish'));
     await screen.findByTestId('biz-conv-done');
     expect(screen.getByTestId('biz-conv-public-url')).toHaveAttribute(

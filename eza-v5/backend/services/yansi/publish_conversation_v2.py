@@ -858,6 +858,10 @@ async def publish_approved_conversation_v2(
     private["v2ConversationDraftId"] = str(draft.id).lower()
     node.private_payload = private
     identity = resolve_publish_content_identity(draft=draft, sealed_turns=sealed_turns)
+    from backend.services.business_yansi.publication import publisher as brand_publisher
+
+    # Freeze brand display identity at publish — later profile renames must not
+    # rewrite historical Discover / public-read cards.
     node.public_payload = {
         **(node.public_payload if isinstance(node.public_payload, dict) else {}),
         "yansiV2": True,
@@ -866,6 +870,7 @@ async def publish_approved_conversation_v2(
         "publicationVersion": publication_version,
         "curiosityQuestion": sealed_turns[0]["question"],
         "turnCount": len(sealed_turns),
+        "businessPublisher": brand_publisher(business),
         **identity,
     }
 

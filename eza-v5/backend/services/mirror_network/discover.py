@@ -352,11 +352,16 @@ def _to_discover_item(
             else v2_discover_publication_version(node)
         )
         kind = content_kind or v2_discover_content_kind(node)
+        from backend.services.mirror_network.yansi_content_identity import (
+            read_content_identity,
+        )
+
+        identity = read_content_identity(payload if isinstance(payload, dict) else None)
         return DiscoverMirrorItem(
             slug=node.slug,
             title=title,
             description=description,
-            sceneImageUrl=scene_url,
+            sceneImageUrl=scene_url or None,
             yansiCount=yansi_count,
             createdAt=_published_iso(node),
             journeyVersion=version,
@@ -368,8 +373,8 @@ def _to_discover_item(
             publicHonorific=public_honorific,
             publicAvatarUrl=public_avatar_url,
             publicAvatarRevision=public_avatar_revision,
-            experienceType=None,
-            contentNature=None,
+            experienceType=identity.get("experienceType"),
+            contentNature=identity.get("contentNature"),
             contentKind=kind,  # type: ignore[arg-type]
         )
 
@@ -628,7 +633,11 @@ async def load_merged_discover_eligible_nodes(
 async def _resolve_v2_business_brand(
     db: AsyncSession, node: MirrorNetworkNode
 ) -> dict[str, Any] | None:
-    """Reliable brand from sealed knowledge bundle — never invents BusinessPublication."""
+    """Reliable brand from sealed knowledge bundle — never invents BusinessPublication.
+
+    Prefer publish-time ``public_payload.businessPublisher`` for displayName so a
+    later BusinessProfile rename cannot rewrite historical Discover cards.
+    """
     from backend.models.business_yansi import BusinessProfile
     from backend.models.mirror_network import YansiPublicationVersionV2
     from backend.models.production import Organization
@@ -636,7 +645,10 @@ async def _resolve_v2_business_brand(
         YansiKnowledgeBundle,
         YansiKnowledgeBundleVersion,
     )
-    from backend.services.business_yansi.publication import enabled, publisher
+    from backend.services.business_yansi.publication import (
+        enabled,
+        public_publisher_view,
+    )
 
     if not enabled():
         return None
@@ -670,7 +682,9 @@ async def _resolve_v2_business_brand(
         or organization.status != "active"
     ):
         return None
-    return publisher(profile)
+    payload = getattr(node, "public_payload", None)
+    sealed = payload.get("businessPublisher") if isinstance(payload, dict) else None
+    return public_publisher_view(profile, sealed=sealed)
 
 
 async def _project_discover_page(
@@ -758,7 +772,15 @@ async def _project_discover_page(
                 brand = None
         else:
             try:
-                brand = await public_publisher(db, item.slug, item.journeyVersion)
+                payload = getattr(node, "public_payload", None)
+                sealed = (
+                    payload.get("businessPublisher")
+                    if isinstance(payload, dict)
+                    else None
+                )
+                brand = await public_publisher(
+                    db, item.slug, item.journeyVersion, sealed=sealed
+                )
             except HTTPException as exc:
                 # No business publication — keep personal/author Discover card.
                 if exc.status_code != 404:

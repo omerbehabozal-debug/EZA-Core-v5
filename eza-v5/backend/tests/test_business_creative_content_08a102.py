@@ -90,6 +90,45 @@ def test_fiction_still_blocks_hard_pii():
     assert raised.value.detail["code"] == "public_content_review_required"
 
 
+def test_fiction_label_cannot_bypass_real_personal_address_gate():
+    """contentNature=real keeps the full public address gate; fiction cannot re-label past it.
+
+    Imagined geography is allowed only when creative fiction is actually framed.
+    A real personal-address shape (mahalle + no.) must still fail closed for real.
+    Hard PII remains fail-closed even under an explicit fiction label.
+    """
+    personal_address = (
+        "Evimiz Kadıköy Caferağa Mahallesi Moda Cadde No. 42 daire 3 adresindedir."
+    )
+    real_identity = {"experienceType": "knowledge", "contentNature": "real"}
+    with pytest.raises(HTTPException) as real_raised:
+        v2ai.proposal_safe_content(
+            "Adresiniz nedir?",
+            personal_address,
+            identity=real_identity,
+        )
+    assert real_raised.value.detail["code"] == "public_content_review_required"
+
+    # Fun experience alone must not open the fiction soft-address path when nature is real.
+    fun_but_real = {"experienceType": "fun", "contentNature": "real"}
+    with pytest.raises(HTTPException) as fun_real_raised:
+        v2ai.proposal_safe_content(
+            "Adresiniz nedir?",
+            personal_address,
+            identity=fun_but_real,
+        )
+    assert fun_real_raised.value.detail["code"] == "public_content_review_required"
+
+    fiction = {"experienceType": "fun", "contentNature": "fiction"}
+    with pytest.raises(HTTPException) as fiction_pii_raised:
+        v2ai.proposal_safe_content(
+            "İletişim?",
+            "Hayali mahallede telefon 0532 111 22 33 ve ornek@firma.com yazın.",
+            identity=fiction,
+        )
+    assert fiction_pii_raised.value.detail["code"] == "public_content_review_required"
+
+
 def test_scientific_real_proposal_marks_unsupported_when_ungrounded():
     snapshot = {
         "sources": [

@@ -57,6 +57,11 @@ def is_v2_discover_node_structure(node: MirrorNetworkNode) -> bool:
 
 
 def is_v2_discover_eligible(node: MirrorNetworkNode) -> bool:
+    """V2 Discover requires public structure plus a public scene/cover URL.
+
+    Coverless publications remain publicly linkable but stay out of Discover.
+    Fun/fiction Yansıs with a proper public cover remain eligible normally.
+    """
     if not is_v2_discover_node_structure(node):
         return False
     return discover_v2_scene_url(node) is not None

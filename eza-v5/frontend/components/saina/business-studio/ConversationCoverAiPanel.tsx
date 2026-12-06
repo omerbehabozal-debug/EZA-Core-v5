@@ -35,7 +35,10 @@ const SUGGESTION_ERROR: Record<string, string> = {
   cover_ai_preview_unavailable: 'Önizleme hazır değil.',
   cover_ai_confirm_unavailable: 'Bu öneri onaylanamaz.',
   cover_ai_links_required: 'Kapak için taslağa bağlı bilgi kaynağı gerekir.',
+  cover_ai_link_not_in_draft: 'Kapak bağlantısı taslaktaki bilgi kaynaklarıyla uyuşmuyor.',
   cover_ai_public_required: 'Keşfet için kapakta herkese açık kullanım izni gerekli.',
+  asset_choice_rejected:
+    'Kapak görseli taslağa bağlanamadı. Önizleme duruyor — ücretli yeniden üretim yok; kaydı tekrar deneyin.',
   draft_immutable: 'Yayımlanmış taslak düzenlenemez.',
   draft_not_editable: 'Bu taslak durumunda AI kapak üretilemez.',
   revision_conflict: 'Taslak sürümü değişti. Sayfayı yenileyip tekrar deneyin.',
@@ -55,6 +58,8 @@ type Props = {
   locked?: boolean;
   onBound: (draft: YansiV2ConversationDraftDto) => void;
   onAssetsChanged?: () => Promise<void> | void;
+  /** Parent uses this to block publish while generate/confirm is in flight. */
+  onBusyChange?: (busy: boolean) => void;
 };
 
 export default function ConversationCoverAiPanel({
@@ -66,23 +71,31 @@ export default function ConversationCoverAiPanel({
   locked = false,
   onBound,
   onAssetsChanged,
+  onBusyChange,
 }: Props) {
   const [visualDirection, setVisualDirection] = useState('');
   const [publicAllowed, setPublicAllowed] = useState(false);
   const [suggestion, setSuggestion] = useState<CoverImageSuggestion | null>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [confirmFailed, setConfirmFailed] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [statusLabel, setStatusLabel] = useState<string | null>(null);
   const pollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const previewObjectRef = useRef<string | null>(null);
 
+  function setBusyState(next: boolean) {
+    setBusy(next);
+    onBusyChange?.(next);
+  }
+
   useEffect(() => {
     return () => {
       if (pollRef.current) clearTimeout(pollRef.current);
       if (previewObjectRef.current) URL.revokeObjectURL(previewObjectRef.current);
+      onBusyChange?.(false);
     };
-  }, []);
+  }, [onBusyChange]);
 
   // Reset private AI preview only when the draft identity changes.
   // Revision bumps (title/Q&A edits, confirm bind) must not wipe a ready preview;
@@ -91,6 +104,7 @@ export default function ConversationCoverAiPanel({
     setSuggestion(null);
     setError(null);
     setStatusLabel(null);
+    setConfirmFailed(false);
     setPublicAllowed(false);
     if (previewObjectRef.current) {
       URL.revokeObjectURL(previewObjectRef.current);
@@ -132,7 +146,7 @@ export default function ConversationCoverAiPanel({
         return;
       }
       if (next.status === 'succeeded' && next.previewReady) {
-        setStatusLabel('Önizleme hazır');
+        setStatusLabel('Önizleme hazır — henüz kapak seçilmedi');
         await loadPreview(proposalId);
         return;
       }
@@ -151,8 +165,9 @@ export default function ConversationCoverAiPanel({
       if (!ok) return;
       beginNewCoverImageSuggestionAttempt(businessId, draftId, draftRevision);
     }
-    setBusy(true);
+    setBusyState(true);
     setError(null);
+    setConfirmFailed(false);
     setStatusLabel('İstek gönderiliyor…');
     try {
       const attempt = resolveCoverImageSuggestionAttempt(
@@ -168,7 +183,7 @@ export default function ConversationCoverAiPanel({
       });
       setSuggestion(row);
       if (row.status === 'succeeded' && row.previewReady) {
-        setStatusLabel('Önizleme hazır');
+        setStatusLabel('Önizleme hazır — henüz kapak seçilmedi');
         await loadPreview(row.proposalId);
       } else if (row.status === 'reserved' || row.status === 'running') {
         await pollUntilReady(row.proposalId);
@@ -181,7 +196,7 @@ export default function ConversationCoverAiPanel({
       setError(suggestionError(code, err instanceof Error ? err.message : undefined));
       setStatusLabel(null);
     } finally {
-      setBusy(false);
+      setBusyState(false);
     }
   }
 
@@ -191,8 +206,9 @@ export default function ConversationCoverAiPanel({
       setError('Kapak olarak kullanmak için herkese açık kullanım iznini işaretleyin.');
       return;
     }
-    setBusy(true);
+    setBusyState(true);
     setError(null);
+    setConfirmFailed(false);
     try {
       const result = await confirmYansiV2CoverImageSuggestion(
         businessId,
@@ -205,9 +221,11 @@ export default function ConversationCoverAiPanel({
           bindCover: true,
         },
       );
+      // Authoritative draft + revision only after confirm succeeds.
       if (result.draft) onBound(result.draft);
       await onAssetsChanged?.();
       setSuggestion(null);
+      setConfirmFailed(false);
       setStatusLabel('Kapak taslağa bağlandı');
       if (previewObjectRef.current) {
         URL.revokeObjectURL(previewObjectRef.current);
@@ -216,9 +234,12 @@ export default function ConversationCoverAiPanel({
       setPreviewUrl(null);
     } catch (err) {
       const code = isBusinessApiError(err) ? err.code : null;
+      setConfirmFailed(true);
       setError(suggestionError(code, err instanceof Error ? err.message : undefined));
+      setStatusLabel('Önizleme duruyor — kaydı tekrar deneyin (yeni ücret yok)');
+      // Keep suggestion + previewUrl; do not clear or trigger paid generation.
     } finally {
-      setBusy(false);
+      setBusyState(false);
     }
   }
 
@@ -226,6 +247,7 @@ export default function ConversationCoverAiPanel({
     setSuggestion(null);
     setError(null);
     setStatusLabel(null);
+    setConfirmFailed(false);
     if (previewObjectRef.current) {
       URL.revokeObjectURL(previewObjectRef.current);
       previewObjectRef.current = null;
@@ -311,8 +333,13 @@ export default function ConversationCoverAiPanel({
             disabled={locked || busy || !publicAllowed}
             onClick={() => void confirmAsCover()}
           >
-            Kapak olarak kullan
+            {confirmFailed ? 'Kaydı tekrar dene' : 'Kapak olarak kullan'}
           </button>
+          {confirmFailed ? (
+            <p className="biz-card-meta" data-testid="biz-conv-cover-ai-resave-hint">
+              Bu düğme mevcut önizlemeyi kaydeder; ücretli yeniden üretim başlatmaz.
+            </p>
+          ) : null}
         </div>
       ) : null}
       {error ? (

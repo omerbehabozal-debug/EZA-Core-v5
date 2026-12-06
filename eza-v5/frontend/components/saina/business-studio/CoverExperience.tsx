@@ -77,6 +77,8 @@ const SUGGESTION_ERROR: Record<string, string> = {
   cover_ai_confirm_unavailable: 'Bu öneri onaylanamaz.',
   cover_ai_links_required: 'Kapak önerisini onaylamak için en az bir bilgi kaynağı gerekir.',
   cover_ai_link_not_in_draft: 'Seçilen bilgi kaynağı bu taslakta yok.',
+  asset_choice_rejected:
+    'Kapak görseli taslağa bağlanamadı. Önizleme duruyor — kaydı tekrar deneyin (yeni ücret yok).',
   archived_asset: 'Bu video arşivlendi.',
 };
 

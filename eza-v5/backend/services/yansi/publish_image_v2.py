@@ -696,12 +696,17 @@ async def publish_single_image_grounded_v2(
         private["v2Idempotency"] = mapping
     private["yansiV2Publish"] = "image_grounded"
     node.private_payload = private
+    from backend.services.business_yansi.publication import publisher as brand_publisher
+
+    # Freeze brand display identity at publish — later profile renames must not
+    # rewrite historical Discover / public-read cards.
     node.public_payload = {
         **(node.public_payload if isinstance(node.public_payload, dict) else {}),
         "yansiV2": True,
         "contentKind": "image",
         "contractHash": contract["contractHash"],
         "publicationVersion": publication_version,
+        "businessPublisher": brand_publisher(business),
     }
 
     try:

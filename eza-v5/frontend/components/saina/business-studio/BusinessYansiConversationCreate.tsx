@@ -326,6 +326,9 @@ export default function BusinessYansiConversationCreate({
   const [previewTab, setPreviewTab] = useState<PreviewTab>('discover');
   const [publishKind, setPublishKind] = useState<'conversation' | 'image'>('conversation');
   const [imageConfirm, setImageConfirm] = useState(false);
+  /** Explicit opt-in: publish without a bound cover (not Discover-eligible). */
+  const [coverlessAck, setCoverlessAck] = useState(false);
+  const [coverAiBusy, setCoverAiBusy] = useState(false);
   const [hydrateBusy, setHydrateBusy] = useState(false);
   const [editLocked, setEditLocked] = useState(false);
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
@@ -545,6 +548,10 @@ export default function BusinessYansiConversationCreate({
       revokeObjectUrl(revoked);
     };
   }, [businessId, draft.coverAssetId]);
+
+  useEffect(() => {
+    if (draft.coverAssetId) setCoverlessAck(false);
+  }, [draft.coverAssetId]);
 
   useEffect(() => {
     if (!dirty) return;
@@ -1543,6 +1550,14 @@ export default function BusinessYansiConversationCreate({
       setError('Yayın yalnızca owner tarafından yapılır.');
       return;
     }
+    if (coverAiBusy) {
+      setError('Kapak kaydı sürüyor. Bitene kadar yayınlanamaz.');
+      return;
+    }
+    if (!draft.coverAssetId && !coverlessAck) {
+      setError('Kapaksız yayın için Keşfet uyarısını onaylayın veya bir kapak bağlayın.');
+      return;
+    }
     await withLock(async () => {
       const current = server;
       if (!current || current.status !== 'approved') {
@@ -1597,6 +1612,14 @@ export default function BusinessYansiConversationCreate({
   async function finalUxDirectPublish() {
     if (!isOwner) {
       setError('Yayın yalnızca owner tarafından yapılır.');
+      return;
+    }
+    if (coverAiBusy) {
+      setError('Kapak kaydı sürüyor. Bitene kadar yayınlanamaz.');
+      return;
+    }
+    if (!draft.coverAssetId && !coverlessAck) {
+      setError('Kapaksız yayın için Keşfet uyarısını onaylayın veya bir kapak bağlayın.');
       return;
     }
     if (publishGuardRef.current || locked) return;
@@ -1686,10 +1709,24 @@ export default function BusinessYansiConversationCreate({
   const approvalDropped =
     sawApproved && status === 'draft' && !server?.publishedNodeId;
   const locked =
-    phase === 'busy' || busy || aiBusy || hydrateBusy || editLocked || uploadBusy || prepareBusy;
+    phase === 'busy' ||
+    busy ||
+    aiBusy ||
+    hydrateBusy ||
+    editLocked ||
+    uploadBusy ||
+    prepareBusy ||
+    coverAiBusy;
   // AI generate/apply may fork a new draft when the current one is published.
   const aiBusyLocked =
-    phase === 'busy' || busy || aiBusy || hydrateBusy || uploadBusy || prepareBusy;
+    phase === 'busy' ||
+    busy ||
+    aiBusy ||
+    hydrateBusy ||
+    uploadBusy ||
+    prepareBusy ||
+    coverAiBusy;
+  const coverlessPublishBlocked = !draft.coverAssetId && !coverlessAck;
   const draftImmutable = isCurrentDraftImmutable();
   const publishedHref = result
     ? yansiV2PublicHref(result.slug, result.publicationVersion, 'conversation')
@@ -2158,7 +2195,8 @@ export default function BusinessYansiConversationCreate({
                     ) : null}
                     {!draft.coverAssetId ? (
                       <p className="biz-card-meta" data-testid="biz-conv-coverless-discover-note">
-                        Kapaksız yayın public bağlantıyla açılır; Keşfet’te görünmez.
+                        Kapaksız yayın public bağlantıyla açılır; Keşfet’te görünmez. Yayın
+                        adımında bunu ayrıca onaylamanız gerekir.
                       </p>
                     ) : null}
                   </section>
@@ -2650,7 +2688,8 @@ export default function BusinessYansiConversationCreate({
                       </div>
                       {!draft.coverAssetId ? (
                         <p className="biz-card-meta" data-testid="biz-conv-review-coverless-note">
-                          Kapaksız yayın public bağlantıyla açılır; Keşfet’te görünmez.
+                          Kapaksız yayın public bağlantıyla açılır; Keşfet’te görünmez. Yayın
+                          önizlemesinde bunu ayrıca onaylamanız gerekir.
                         </p>
                       ) : null}
                       {!draft.coverAssetId && recommendedCoverAssetId ? (
@@ -2710,13 +2749,15 @@ export default function BusinessYansiConversationCreate({
                           draftRevision={draft.revision}
                           knowledgeVersionIds={readySourceIds}
                           enabled={coverAiEnabled}
-                          locked={locked}
+                          locked={locked && !coverAiBusy}
+                          onBusyChange={setCoverAiBusy}
                           onBound={(dto) => {
                             const merged = applyServerDraft(draft, dto);
                             persist(merged);
                             setServer(dto);
                             rememberDraft(dto);
                             setDirty(false);
+                            setCoverlessAck(false);
                             if (dto.status === 'draft' && sawApproved) {
                               /* approval invalidation surfaced by existing banner */
                             }
@@ -2970,6 +3011,19 @@ export default function BusinessYansiConversationCreate({
                     </p>
                   ) : null}
 
+                  {!draft.coverAssetId && !editLocked ? (
+                    <label className="biz-conv-image-confirm" data-testid="biz-conv-preview-coverless">
+                      <input
+                        type="checkbox"
+                        data-testid="biz-conv-coverless-ack"
+                        checked={coverlessAck}
+                        disabled={locked}
+                        onChange={(e) => setCoverlessAck(e.target.checked)}
+                      />{' '}
+                      Kapaksız yayımlamayı bilerek seçiyorum (Keşfet’te görünmeyecek).
+                    </label>
+                  ) : null}
+
                   <div
                     className={`biz-actions${finalUx ? ' biz-actions--preview-overlay' : ''}`}
                   >
@@ -3014,6 +3068,7 @@ export default function BusinessYansiConversationCreate({
                         data-testid="biz-conv-publish"
                         disabled={
                           locked ||
+                          coverlessPublishBlocked ||
                           publishGuardRef.current ||
                           (finalUx ? status === 'published' : status !== 'approved')
                         }
@@ -3025,7 +3080,11 @@ export default function BusinessYansiConversationCreate({
                           void publishDraft();
                         }}
                       >
-                        {phase === 'busy' ? 'Yayımlanıyor…' : 'Yayınla'}
+                        {coverAiBusy
+                          ? 'Kapak kaydediliyor…'
+                          : phase === 'busy'
+                            ? 'Yayımlanıyor…'
+                            : 'Yayınla'}
                       </button>
                     ) : null}
                   </div>
